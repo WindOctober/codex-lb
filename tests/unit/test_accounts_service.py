@@ -4,8 +4,10 @@ from datetime import datetime
 
 import pytest
 
+from app.core.account_groups import account_builtin_group_names
 from app.core.auth.refresh import RefreshError
 from app.core.crypto import TokenEncryptor
+from app.core.plan_types import account_plan_family, coerce_account_plan_type, normalize_account_plan_type
 from app.core.usage.models import (
     RateLimitResetConsumePayload,
     RateLimitResetCreditBankPayload,
@@ -17,6 +19,22 @@ from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus
 from app.modules.accounts.service import AccountResetCreditError, AccountsService, _quota_timeline_bucket_count
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("raw", ["promax", "PROMAX", " ProMax "])
+def test_promax_identity_and_family(raw: str) -> None:
+    assert coerce_account_plan_type(raw, "free") == "promax"
+    assert normalize_account_plan_type(raw) == "promax"
+    assert account_plan_family(raw) == "pro"
+    account = Account(id="promax", email="promax@example.com", plan_type=raw, kyc_enabled=False)
+    assert account_builtin_group_names(account) == {"pro"}
+
+
+def test_unknown_plans_are_not_invented_as_pro() -> None:
+    assert account_plan_family("pro_unannounced") is None
+    assert coerce_account_plan_type("pro_unannounced", "free") == "pro_unannounced"
+    account = Account(id="unknown", email="unknown@example.com", plan_type="pro_unannounced", kyc_enabled=False)
+    assert account_builtin_group_names(account) == {"general"}
 
 
 class _Repo:

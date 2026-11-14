@@ -40,6 +40,7 @@ from app.core.resilience.memory_monitor import configure as configure_memory_mon
 from app.core.usage.refresh_scheduler import build_usage_refresh_scheduler
 from app.db.session import SessionLocal, close_db, init_background_db, init_db
 from app.modules.accounts import api as accounts_api
+from app.modules.accounts.quality_scheduler import AccountQualityScheduler
 from app.modules.api_keys import api as api_keys_api
 from app.modules.audit import api as audit_api
 from app.modules.codex_reset_forecast import api as codex_reset_forecast_api
@@ -154,6 +155,7 @@ async def lifespan(app: FastAPI):
         logger.info("API provider model snapshot startup refresh disabled")
     usage_scheduler = build_usage_refresh_scheduler()
     model_scheduler = build_model_refresh_scheduler()
+    quality_scheduler = AccountQualityScheduler()
     sticky_session_cleanup_scheduler = build_sticky_session_cleanup_scheduler()
     codex_reset_forecast_service = build_codex_reset_forecast_service()
     news_service = build_news_service()
@@ -163,6 +165,7 @@ async def lifespan(app: FastAPI):
     app.state.scholar_service = scholar_service
     await usage_scheduler.start()
     await model_scheduler.start()
+    await quality_scheduler.start()
     await sticky_session_cleanup_scheduler.start()
     await codex_reset_forecast_service.start()
     await news_service.start()
@@ -336,6 +339,7 @@ async def lifespan(app: FastAPI):
         await codex_reset_forecast_service.stop()
         await sticky_session_cleanup_scheduler.stop()
         await model_scheduler.stop()
+        await quality_scheduler.stop()
         await usage_scheduler.stop()
         try:
             await close_upstream_egress_runtime()

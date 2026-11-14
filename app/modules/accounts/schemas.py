@@ -5,6 +5,7 @@ from typing import List
 
 from pydantic import Field
 
+from app.modules.accounts.quality import AccountQuality
 from app.modules.shared.schemas import DashboardModel
 
 
@@ -79,6 +80,7 @@ class AccountAvailabilityBreakdown(DashboardModel):
 
 
 class AccountSummary(DashboardModel):
+    quality: AccountQuality | None = None
     account_id: str
     email: str
     display_name: str

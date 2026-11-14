@@ -57,11 +57,11 @@ async def _seed_usage_history(account_id: str, *, window: str, used_percent: flo
         await session.commit()
 
 
-async def _import_test_account(async_client, *, raw_account_id: str, email: str) -> str:
+async def _import_test_account(async_client, *, raw_account_id: str, email: str, plan_type: str = "plus") -> str:
     payload = {
         "email": email,
         "chatgpt_account_id": raw_account_id,
-        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"},
+        "https://api.openai.com/auth": {"chatgpt_plan_type": plan_type},
     }
     auth_json = {
         "tokens": {
@@ -77,6 +77,18 @@ async def _import_test_account(async_client, *, raw_account_id: str, email: str)
     )
     assert response.status_code == 200
     return generate_unique_account_id(raw_account_id, email)
+
+
+@pytest.mark.asyncio
+async def test_import_promax_preserves_subtype_and_pro_group(async_client):
+    account_id = await _import_test_account(
+        async_client, raw_account_id="max-account", email="max@example.com", plan_type="PROMAX"
+    )
+    response = await async_client.get("/api/accounts")
+    assert response.status_code == 200
+    summary = next(a for a in response.json()["accounts"] if a["accountId"] == account_id)
+    assert summary["planType"] == "promax"
+    assert summary["groups"] == ["pro"]
 
 
 @pytest.mark.asyncio

@@ -213,6 +213,8 @@ class Settings(BaseSettings):
     images_default_model: str = "gpt-image-2"
     images_max_partial_images: int = Field(default=3, ge=0, le=3)
     model_registry_enabled: bool = False
+    account_quality_monitor_enabled: bool = False
+    account_quality_fingerprint_dir: str | None = None
     model_registry_refresh_interval_seconds: int = Field(default=300, gt=0)
     api_provider_model_refresh_enabled: bool = False
     news_refresh_enabled: bool = False

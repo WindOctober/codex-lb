@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI, Request, WebSocket
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_background_session, get_session
+from app.modules.accounts.quality_repository import QualityRepository
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.service import AccountsService
 from app.modules.api_keys.repository import ApiKeysRepository
@@ -140,6 +141,7 @@ def get_accounts_context(
         usage_repository,
         additional_usage_repository,
         usage_refresh_repo_factory=background_usage_refresh_repo_context,
+        quality_repo=QualityRepository(session),
     )
     return AccountsContext(
         session=session,

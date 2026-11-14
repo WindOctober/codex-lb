@@ -5,8 +5,8 @@ import json
 import logging
 import math
 from dataclasses import dataclass
-from datetime import timedelta
-from typing import Mapping, cast
+from datetime import datetime, timedelta
+from typing import Mapping, TypedDict, cast
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -33,6 +33,7 @@ from app.core.clients.usage import (
 from app.core.clients.usage import (
     consume_rate_limit_reset_credit as consume_upstream_rate_limit_reset_credit,
 )
+from app.core.config.settings import get_settings
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import coerce_account_plan_type
 from app.core.usage.models import RateLimitResetConsumePayload, RateLimitResetCreditBankPayload
@@ -42,8 +43,6 @@ from app.db.models import (
     ACCOUNT_PROVIDER_OPENAI_OAUTH,
     Account,
     AccountStatus,
-    AdditionalUsageHistory,
-    UsageHistory,
 )
 from app.modules.accounts.auth_manager import AuthManager
 from app.modules.accounts.mappers import (
@@ -51,6 +50,7 @@ from app.modules.accounts.mappers import (
     build_account_summaries,
     build_account_usage_trends,
 )
+from app.modules.accounts.quality_repository import QualityRepository
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.schemas import (
     AccountAdditionalQuota,
@@ -101,6 +101,10 @@ class AccountResetCreditError(ValueError):
     pass
 
 
+class _SubscriptionRenewalUpdate(TypedDict, total=False):
+    subscription_renews_at: datetime | None
+
+
 @dataclass(frozen=True, slots=True)
 class _AvailabilityOutcome:
     ok: bool
@@ -124,17 +128,6 @@ class AccountRuntimeOccupancy:
         return self.sessions > 0 or self.pending_requests > 0 or self.queued_requests > 0 or self.busy_sessions > 0
 
 
-def _overlay_latest_model_usage(
-    base: dict[str, UsageHistory],
-    latest: dict[str, AdditionalUsageHistory],
-) -> dict[str, UsageHistory | AdditionalUsageHistory]:
-    if not latest:
-        return base
-    merged = dict(base)
-    merged.update(latest)
-    return merged
-
-
 class AccountsService:
     def __init__(
         self,
@@ -143,8 +136,10 @@ class AccountsService:
         additional_usage_repo: AdditionalUsageRepository | AdditionalUsageRepositoryPort | None = None,
         *,
         usage_refresh_repo_factory: UsageRefreshRepoFactory | None = None,
+        quality_repo: QualityRepository | None = None,
     ) -> None:
         self._repo = repo
+        self._quality_repo = quality_repo
         self._usage_repo = usage_repo
         self._additional_usage_repo = additional_usage_repo
         self._usage_updater = (
@@ -192,8 +187,8 @@ class AccountsService:
                 latest_secondary = await additional_usage_repo.latest_by_account(
                     latest_quota_key, "secondary", account_ids=account_ids
                 )
-                primary_usage = _overlay_latest_model_usage(primary_usage, latest_primary)
-                secondary_usage = _overlay_latest_model_usage(secondary_usage, latest_secondary)
+                primary_usage = usage_core.overlay_latest_model_usage(primary_usage, latest_primary)
+                secondary_usage = usage_core.overlay_latest_model_usage(secondary_usage, latest_secondary)
             quota_keys = await additional_usage_repo.list_quota_keys(account_ids=account_ids)
             for quota_key in quota_keys:
                 primary_entries = await additional_usage_repo.latest_by_account(quota_key, "primary")
@@ -230,7 +225,7 @@ class AccountsService:
         for account_quota_list in additional_quotas_by_account.values():
             account_quota_list.sort(key=lambda quota: quota.display_label or quota.quota_key or quota.limit_name)
 
-        return build_account_summaries(
+        summaries = build_account_summaries(
             accounts=accounts,
             primary_usage=primary_usage,
             secondary_usage=secondary_usage,
@@ -238,6 +233,17 @@ class AccountsService:
             additional_quotas_by_account=additional_quotas_by_account,
             encryptor=self._encryptor,
         )
+        if self._quality_repo is not None:
+            qualities = await self._quality_repo.snapshots(
+                account_ids,
+                enabled=get_settings().account_quality_monitor_enabled,
+                now=utcnow(),
+            )
+            for summary in summaries:
+                summary.quality = qualities.get(summary.account_id)
+                if summary.quality is not None:
+                    summary.quality.history = summary.quality.history[-12:]
+        return summaries
 
     async def get_account_quota_status(
         self,
@@ -534,18 +540,20 @@ class AccountsService:
         )
 
     async def update_account(self, account_id: str, payload: AccountUpdateRequest) -> AccountSummary | None:
-        update_kwargs = {
-            "configured_priority": payload.configured_priority,
-            "kyc_enabled": payload.kyc_enabled,
-            "fast_service_tier_enabled": payload.fast_service_tier_enabled,
-            "primary_drain_priority_enabled": payload.primary_drain_priority_enabled,
-            "groups": _normalize_group_names(payload.groups) if payload.groups is not None else None,
-        }
+        renewal_update: _SubscriptionRenewalUpdate = {}
         if "subscription_renews_at" in payload.model_fields_set:
-            update_kwargs["subscription_renews_at"] = (
+            renewal_update["subscription_renews_at"] = (
                 to_utc_naive(payload.subscription_renews_at) if payload.subscription_renews_at is not None else None
             )
-        updated = await self._repo.update_routing_settings(account_id, **update_kwargs)
+        updated = await self._repo.update_routing_settings(
+            account_id,
+            configured_priority=payload.configured_priority,
+            kyc_enabled=payload.kyc_enabled,
+            fast_service_tier_enabled=payload.fast_service_tier_enabled,
+            primary_drain_priority_enabled=payload.primary_drain_priority_enabled,
+            groups=_normalize_group_names(payload.groups) if payload.groups is not None else None,
+            **renewal_update,
+        )
         if updated is None:
             return None
         get_account_selection_cache().invalidate()
@@ -811,11 +819,6 @@ def _quota_timeline_bucket_count(*, since_epoch: int, until_epoch: int, bucket_s
     if until_epoch <= aligned_start:
         return 1
     return max(1, math.ceil((until_epoch - aligned_start) / bucket_seconds))
-
-
-def _availability_failure_reason(message: str) -> str:
-    normalized = message.strip() or "Probe request failed"
-    return f"Availability probe failed: {normalized}"
 
 
 def _availability_probe_failure(account: Account) -> _AvailabilityOutcome:

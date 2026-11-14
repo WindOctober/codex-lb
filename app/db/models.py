@@ -177,6 +177,16 @@ class Account(Base):
     )
 
 
+class AccountQualityMonitor(Base):
+    __tablename__ = "account_quality_monitors"
+
+    account_id: Mapped[str] = mapped_column(String, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    state_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
+    next_check_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    claim_token: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class UsageHistory(Base):
     __tablename__ = "usage_history"
 

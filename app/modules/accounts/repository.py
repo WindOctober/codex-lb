@@ -32,6 +32,7 @@ from app.db.models import (
     StickySession,
     UsageHistory,
 )
+from app.modules.accounts.quality_repository import QualityRepository
 
 _SETTINGS_ROW_ID = 1
 _DUPLICATE_ACCOUNT_SUFFIX = "__copy"
@@ -94,21 +95,6 @@ class AccountsRepository:
             select(Account).options(selectinload(Account.group_memberships)).order_by(Account.email)
         )
         return list(result.scalars().all())
-
-    async def list_openai_accounts(self) -> list[Account]:
-        result = await self._session.execute(
-            select(Account).where(Account.provider_kind == ACCOUNT_PROVIDER_OPENAI_OAUTH).order_by(Account.email)
-        )
-        return list(result.scalars().all())
-
-    async def has_active_api_key_accounts(self) -> bool:
-        result = await self._session.execute(
-            select(Account.id)
-            .where(Account.provider_kind == ACCOUNT_PROVIDER_API_KEY)
-            .where(Account.status.notin_((AccountStatus.PAUSED, AccountStatus.DEACTIVATED)))
-            .limit(1)
-        )
-        return result.scalar_one_or_none() is not None
 
     async def list_request_usage_summary_by_account(
         self,
@@ -429,6 +415,7 @@ class AccountsRepository:
         result = await self._session.execute(
             update(Account).where(Account.id == account_id).values(**values).returning(Account.id)
         )
+        await QualityRepository(self._session).invalidate(account_id, utcnow())
         await self._session.commit()
         return result.scalar_one_or_none() is not None
 
@@ -511,23 +498,9 @@ class AccountsRepository:
             return None
         return await self.get_by_id(updated_id)
 
-    async def update_priority(self, account_id: str, configured_priority: int) -> Account | None:
-        return await self.update_routing_settings(account_id, configured_priority=configured_priority)
-
     async def update_all_fast_service_tier(self, *, enabled: bool) -> int:
         result = await self._session.execute(
             update(Account).values(fast_service_tier_enabled=enabled).returning(Account.id)
-        )
-        updated_ids = result.scalars().all()
-        await self._session.commit()
-        return len(updated_ids)
-
-    async def clear_primary_drain_priority(self) -> int:
-        result = await self._session.execute(
-            update(Account)
-            .where(Account.primary_drain_priority_enabled.is_(True))
-            .values(primary_drain_priority_enabled=False)
-            .returning(Account.id)
         )
         updated_ids = result.scalars().all()
         await self._session.commit()
