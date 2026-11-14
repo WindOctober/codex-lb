@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -77,6 +78,50 @@ def test_auto_egress_stays_direct_without_proxy_url() -> None:
     runtime._apply_probe_result(direct_ok=False, proxy_ok=None, now=110.0)
 
     assert runtime.select().route == "direct"
+
+
+def test_fixed_proxy_snapshot_reports_proxy_route() -> None:
+    runtime = UpstreamEgressRuntime(
+        Settings(
+            upstream_egress_mode="proxy",
+            upstream_proxy_url="http://127.0.0.1:7890",
+        )
+    )
+
+    assert runtime.select().route == "proxy"
+    assert runtime.snapshot().selected_route == "proxy"
+
+
+@pytest.mark.asyncio
+async def test_auto_egress_probes_direct_and_proxy_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = UpstreamEgressRuntime(
+        Settings(
+            upstream_egress_mode="auto",
+            upstream_proxy_url="http://127.0.0.1:7890",
+            upstream_egress_fail_threshold=1,
+            upstream_egress_recover_threshold=1,
+            upstream_egress_cooldown_seconds=0,
+        )
+    )
+    direct_started = asyncio.Event()
+    proxy_started = asyncio.Event()
+
+    async def fake_probe(*, proxy_url: str | None) -> tuple[bool, int]:
+        if proxy_url is None:
+            direct_started.set()
+            await asyncio.wait_for(proxy_started.wait(), timeout=1)
+            return False, 9000
+        proxy_started.set()
+        await asyncio.wait_for(direct_started.wait(), timeout=1)
+        return True, 100
+
+    monkeypatch.setattr(runtime, "_probe", fake_probe)
+
+    snapshot = await runtime.probe_once()
+
+    assert snapshot.direct_ok is False
+    assert snapshot.proxy_ok is True
+    assert snapshot.selected_route == "proxy"
 
 
 class _FakeGetContext:

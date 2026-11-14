@@ -89,11 +89,16 @@ class UpstreamEgressRuntime:
         return EgressSelection(route="direct")
 
     async def probe_once(self) -> EgressSnapshot:
-        direct_ok, direct_latency_ms = await self._probe(proxy_url=None)
-        proxy_ok = None
-        proxy_latency_ms = None
-        if self._settings.upstream_proxy_url:
-            proxy_ok, proxy_latency_ms = await self._probe(proxy_url=self._settings.upstream_proxy_url)
+        proxy_url = self._settings.upstream_proxy_url
+        if proxy_url:
+            (direct_ok, direct_latency_ms), (proxy_ok, proxy_latency_ms) = await asyncio.gather(
+                self._probe(proxy_url=None),
+                self._probe(proxy_url=proxy_url),
+            )
+        else:
+            direct_ok, direct_latency_ms = await self._probe(proxy_url=None)
+            proxy_ok = None
+            proxy_latency_ms = None
         async with self._lock:
             self._apply_probe_result(
                 direct_ok=direct_ok,
@@ -105,9 +110,15 @@ class UpstreamEgressRuntime:
             return self.snapshot()
 
     def snapshot(self) -> EgressSnapshot:
+        mode = self._settings.upstream_egress_mode
+        selected_route = self._selected_route
+        if mode == "direct":
+            selected_route = "direct"
+        elif mode == "proxy":
+            selected_route = "proxy"
         return EgressSnapshot(
-            mode=self._settings.upstream_egress_mode,
-            selected_route=self._selected_route,
+            mode=mode,
+            selected_route=selected_route,
             proxy_configured=self._settings.upstream_proxy_url is not None,
             direct_ok=self._direct_ok,
             proxy_ok=self._proxy_ok,
