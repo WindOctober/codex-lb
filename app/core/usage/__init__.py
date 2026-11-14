@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Iterable, Mapping
 
-from app.core.plan_types import normalize_account_plan_type
+from app.core.plan_types import account_plan_family
 from app.core.usage.types import (
     UsageCostSummary,
     UsageHistoryPayload,
@@ -13,7 +13,7 @@ from app.core.usage.types import (
     UsageWindowSnapshot,
     UsageWindowSummary,
 )
-from app.db.models import Account
+from app.db.models import Account, AdditionalUsageHistory, UsageHistory
 
 PLAN_CAPACITY_CREDITS_PRIMARY = {
     "free": 33.75,
@@ -37,6 +37,23 @@ PLAN_CAPACITY_CREDITS_SECONDARY = {
 
 DEFAULT_WINDOW_MINUTES_PRIMARY = 300
 DEFAULT_WINDOW_MINUTES_SECONDARY = 10080
+
+
+def usage_window_row(entry: UsageHistory | AdditionalUsageHistory) -> UsageWindowRow:
+    return UsageWindowRow(
+        account_id=entry.account_id,
+        used_percent=entry.used_percent,
+        reset_at=entry.reset_at,
+        window_minutes=entry.window_minutes,
+        recorded_at=entry.recorded_at,
+    )
+
+
+def overlay_latest_model_usage(
+    base: Mapping[str, UsageHistory],
+    latest: Mapping[str, AdditionalUsageHistory],
+) -> dict[str, UsageHistory | AdditionalUsageHistory]:
+    return {**base, **latest}
 
 
 def _normalize_window_key(window: str | None) -> str:
@@ -142,7 +159,8 @@ def summarize_usage_window(
 
 
 def capacity_for_plan(plan_type: str | None, window: str) -> float | None:
-    normalized = normalize_account_plan_type(plan_type)
+    # Pro Max uses the existing Pro estimate, not a guessed allowance multiplier.
+    normalized = account_plan_family(plan_type)
     if not normalized:
         return None
     window_key = _normalize_window_key(window)

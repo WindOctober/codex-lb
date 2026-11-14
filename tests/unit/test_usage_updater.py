@@ -971,14 +971,15 @@ async def test_usage_updater_failure_does_not_retire_primary(monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_usage_updater_syncs_plan_type_from_usage_payload(monkeypatch) -> None:
+@pytest.mark.parametrize("plan_type", ["plus", "promax"])
+async def test_usage_updater_syncs_plan_type_from_usage_payload(monkeypatch, plan_type) -> None:
     monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.config.settings import get_settings
 
     get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
-        return UsagePayload.model_validate({"plan_type": "plus"})
+        return UsagePayload.model_validate({"plan_type": plan_type})
 
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
 
@@ -991,11 +992,11 @@ async def test_usage_updater_syncs_plan_type_from_usage_payload(monkeypatch) -> 
 
     await updater.refresh_accounts([acc], latest_usage={})
 
-    assert acc.plan_type == "plus"
+    assert acc.plan_type == plan_type
     assert len(accounts_repo.token_updates) == 1
     token_update = accounts_repo.token_updates[0]
     assert token_update["account_id"] == "acc_plan_sync"
-    assert token_update["plan_type"] == "plus"
+    assert token_update["plan_type"] == plan_type
     assert usage_repo.entries == []
 
 

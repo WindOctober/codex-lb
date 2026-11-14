@@ -16,6 +16,12 @@ from app.core.utils.time import utcnow
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("window", ["primary", "secondary", "5h", "7d"])
+def test_promax_capacity_uses_conservative_pro_estimate(window: str) -> None:
+    assert capacity_for_plan("promax", window) == capacity_for_plan("pro", window)
+    assert capacity_for_plan("promax", window) != capacity_for_plan("free", window)
+
+
 def test_used_credits_from_percent():
     assert used_credits_from_percent(25.0, 200.0) == 50.0
     assert used_credits_from_percent(None, 200.0) is None

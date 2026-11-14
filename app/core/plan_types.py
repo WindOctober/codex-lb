@@ -6,6 +6,7 @@ ACCOUNT_PLAN_TYPES: Final[set[str]] = {
     "free",
     "plus",
     "pro",
+    "promax",
     "team",
     "business",
     "enterprise",
@@ -46,6 +47,12 @@ def canonicalize_account_plan_type(value: str | None) -> str | None:
     if normalized in ACCOUNT_PLAN_TYPES:
         return normalized
     return cleaned
+
+
+def account_plan_family(value: str | None) -> str | None:
+    """Classify known subtypes without discarding their stored plan identity."""
+    normalized = normalize_account_plan_type(value)
+    return "pro" if normalized == "promax" else normalized
 
 
 def coerce_account_plan_type(value: str | None, default: str) -> str:

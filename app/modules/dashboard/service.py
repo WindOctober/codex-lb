@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 
 from app.core import usage as usage_core
@@ -79,8 +80,8 @@ class DashboardService:
             latest_secondary = await self._repo.latest_additional_usage_by_account(
                 latest_quota_key, "secondary", account_ids=account_ids
             )
-            primary_usage = _overlay_latest_model_usage(primary_usage, latest_primary)
-            secondary_usage = _overlay_latest_model_usage(secondary_usage, latest_secondary)
+            primary_usage = usage_core.overlay_latest_model_usage(primary_usage, latest_primary)
+            secondary_usage = usage_core.overlay_latest_model_usage(secondary_usage, latest_secondary)
 
         account_summaries = build_account_summaries(
             accounts=accounts,
@@ -298,28 +299,8 @@ def _build_depletion_by_window(
     return _aggregate(primary_history, "primary"), _aggregate(secondary_history, "secondary")
 
 
-def _overlay_latest_model_usage(
-    base: dict[str, UsageHistory],
-    latest: dict[str, AdditionalUsageHistory],
-) -> dict[str, UsageHistory | AdditionalUsageHistory]:
-    if not latest:
-        return base
-    merged = dict(base)
-    merged.update(latest)
-    return merged
-
-
-def _rows_from_latest(latest: dict[str, UsageHistory | AdditionalUsageHistory]) -> list[UsageWindowRow]:
-    return [
-        UsageWindowRow(
-            account_id=entry.account_id,
-            used_percent=entry.used_percent,
-            reset_at=entry.reset_at,
-            window_minutes=entry.window_minutes,
-            recorded_at=entry.recorded_at,
-        )
-        for entry in latest.values()
-    ]
+def _rows_from_latest(latest: Mapping[str, UsageHistory | AdditionalUsageHistory]) -> list[UsageWindowRow]:
+    return [usage_core.usage_window_row(entry) for entry in latest.values()]
 
 
 def _should_use_weekly_primary_history(
@@ -327,24 +308,14 @@ def _should_use_weekly_primary_history(
     secondary_entry: UsageHistory | AdditionalUsageHistory | None,
 ) -> bool:
     return usage_core.should_use_weekly_primary(
-        _usage_history_to_window_row(primary_entry),
-        _usage_history_to_window_row(secondary_entry) if secondary_entry is not None else None,
-    )
-
-
-def _usage_history_to_window_row(entry: UsageHistory | AdditionalUsageHistory) -> UsageWindowRow:
-    return UsageWindowRow(
-        account_id=entry.account_id,
-        used_percent=entry.used_percent,
-        reset_at=entry.reset_at,
-        window_minutes=entry.window_minutes,
-        recorded_at=entry.recorded_at,
+        usage_core.usage_window_row(primary_entry),
+        usage_core.usage_window_row(secondary_entry) if secondary_entry is not None else None,
     )
 
 
 def _latest_recorded_at(
-    primary_usage: dict[str, UsageHistory | AdditionalUsageHistory],
-    secondary_usage: dict[str, UsageHistory | AdditionalUsageHistory],
+    primary_usage: Mapping[str, UsageHistory | AdditionalUsageHistory],
+    secondary_usage: Mapping[str, UsageHistory | AdditionalUsageHistory],
     additional_ts: datetime | None = None,
 ):
     timestamps = [
@@ -486,8 +457,8 @@ def _all_members_deactivated(members: list[AccountSummary]) -> bool:
     return bool(members) and all(member.status == "deactivated" for member in members)
 
 
-def _aggregate_group_status(statuses: list[str] | tuple[str, ...] | object) -> str:
-    values = list(statuses) if not isinstance(statuses, list) else statuses
+def _aggregate_group_status(statuses: Iterable[str]) -> str:
+    values = list(statuses)
     if any(status == "active" for status in values):
         return "active"
     if any(status == "rate_limited" for status in values):
@@ -501,13 +472,8 @@ def _aggregate_group_status(statuses: list[str] | tuple[str, ...] | object) -> s
     return "unknown"
 
 
-def _aggregate_routing_tier(values: object) -> str:
-    tiers = [value for value in values if isinstance(value, str)]
-    if "openai_free" in tiers:
-        return "openai_free"
-    if "openai_paid" in tiers:
-        return "openai_paid"
-    return "openai_paid"
+def _aggregate_routing_tier(values: Iterable[str]) -> str:
+    return "openai_free" if "openai_free" in values else "openai_paid"
 
 
 def _weighted_remaining_percent(

@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.db.models import ACCOUNT_PROVIDER_API_KEY
+from app.core.plan_types import account_plan_family
+from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account
 
 GROUP_GENERAL = "general"
 GROUP_KYC = "kyc"
@@ -22,7 +23,7 @@ def account_builtin_group_names(account: Any) -> set[str]:
     groups: set[str] = set()
     if bool(getattr(account, "kyc_enabled", False)):
         groups.add(GROUP_KYC)
-    plan_type = str(getattr(account, "plan_type", "") or "").strip().lower()
+    plan_type = account_plan_family(getattr(account, "plan_type", None))
     if plan_type == GROUP_PLUS:
         groups.add(GROUP_PLUS)
     if plan_type == GROUP_PRO:
@@ -53,3 +54,14 @@ def _provider_group_name(account: Any) -> str:
         suffix = suffix.removeprefix("provider_")
     suffix = suffix[-12:] if suffix else "account"
     return f"{GROUP_PROVIDER_PREFIX}{slug}:{suffix}"
+
+
+def account_group_names(account: Account) -> set[str]:
+    memberships = account.__dict__.get("group_memberships", [])
+    groups = {
+        membership.group_name.strip().lower()
+        for membership in memberships
+        if getattr(membership, "group_name", None) and membership.group_name.strip()
+    }
+    groups.update(account_builtin_group_names(account))
+    return groups

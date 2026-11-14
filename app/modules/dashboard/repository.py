@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.usage.types import BucketModelAggregate, RequestActivityAggregate
-from app.db.models import Account, AdditionalUsageHistory, RequestLog, UsageHistory
+from app.db.models import Account, AdditionalUsageHistory, UsageHistory
 from app.modules.accounts.repository import AccountRequestUsageSummary, AccountsRepository
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
@@ -31,14 +31,6 @@ class DashboardRepository:
     ) -> dict[str, AccountRequestUsageSummary]:
         return await self._accounts_repo.list_request_usage_summary_by_account(account_ids)
 
-    async def usage_history_since(
-        self,
-        account_id: str,
-        window: str,
-        since: datetime,
-    ) -> list[UsageHistory]:
-        return await self._usage_repo.history_since(account_id, window, since)
-
     async def bulk_usage_history_since(
         self,
         account_ids: list[str],
@@ -49,9 +41,6 @@ class DashboardRepository:
 
     async def latest_window_minutes(self, window: str) -> int | None:
         return await self._usage_repo.latest_window_minutes(window)
-
-    async def list_logs_since(self, since: datetime) -> list[RequestLog]:
-        return await self._logs_repo.list_since(since)
 
     async def aggregate_logs_by_bucket(
         self,
@@ -65,14 +54,6 @@ class DashboardRepository:
 
     async def top_error_since(self, since: datetime) -> str | None:
         return await self._logs_repo.top_error_since(since)
-
-    async def list_additional_quota_keys(
-        self,
-        *,
-        account_ids: Collection[str] | None = None,
-        since: datetime | None = None,
-    ) -> list[str]:
-        return await self._additional_usage_repo.list_quota_keys(account_ids=account_ids, since=since)
 
     async def latest_additional_usage_by_account(
         self,

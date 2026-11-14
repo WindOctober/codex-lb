@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -9,7 +10,7 @@ from app.core.account_priorities import account_configured_priority, account_rou
 from app.core.auth import DEFAULT_PLAN, extract_id_token_claims
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import coerce_account_plan_type
-from app.core.usage.types import UsageTrendBucket, UsageWindowRow
+from app.core.usage.types import UsageTrendBucket
 from app.core.utils.time import from_epoch_seconds
 from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AdditionalUsageHistory, UsageHistory
 from app.modules.accounts.schemas import (
@@ -38,8 +39,8 @@ class _PrimaryUsageBucket:
 def build_account_summaries(
     *,
     accounts: list[Account],
-    primary_usage: dict[str, UsageHistory | AdditionalUsageHistory],
-    secondary_usage: dict[str, UsageHistory | AdditionalUsageHistory],
+    primary_usage: Mapping[str, UsageHistory | AdditionalUsageHistory],
+    secondary_usage: Mapping[str, UsageHistory | AdditionalUsageHistory],
     request_usage_by_account: dict[str, AccountRequestUsage] | None = None,
     additional_quotas_by_account: dict[str, list[AccountAdditionalQuota]] | None = None,
     encryptor: TokenEncryptor,
@@ -154,19 +155,11 @@ def _effective_usage_windows(
         return primary_usage, secondary_usage
     if secondary_usage is None:
         return None, primary_usage
-    if usage_core.should_use_weekly_primary(_to_window_row(primary_usage), _to_window_row(secondary_usage)):
+    if usage_core.should_use_weekly_primary(
+        usage_core.usage_window_row(primary_usage), usage_core.usage_window_row(secondary_usage)
+    ):
         return None, primary_usage
     return None, secondary_usage
-
-
-def _to_window_row(entry: UsageHistory | AdditionalUsageHistory) -> UsageWindowRow:
-    return UsageWindowRow(
-        account_id=entry.account_id,
-        used_percent=entry.used_percent,
-        reset_at=entry.reset_at,
-        window_minutes=entry.window_minutes,
-        recorded_at=entry.recorded_at,
-    )
 
 
 def _build_auth_status(account: Account, encryptor: TokenEncryptor) -> AccountAuthStatus:
