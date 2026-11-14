@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from app.core.crypto import TokenEncryptor
 from app.core.utils.time import utcnow
-from app.db.models import Account, AccountStatus, StickySessionKind
+from app.db.models import LEGACY_STICKY_TENANT_ID, Account, AccountStatus, StickySessionKind
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.settings.repository import SettingsRepository
@@ -61,6 +61,7 @@ async def _set_affinity_ttl(seconds: int) -> None:
 
 async def _insert_sticky_session(
     *,
+    tenant_id: str = LEGACY_STICKY_TENANT_ID,
     key: str,
     account_id: str,
     kind: StickySessionKind,
@@ -71,11 +72,12 @@ async def _insert_sticky_session(
         await session.execute(
             text(
                 """
-                INSERT INTO sticky_sessions (key, account_id, kind, created_at, updated_at)
-                VALUES (:key, :account_id, :kind, :timestamp, :timestamp)
+                INSERT INTO sticky_sessions (tenant_id, key, account_id, kind, created_at, updated_at)
+                VALUES (:tenant_id, :key, :account_id, :kind, :timestamp, :timestamp)
                 """
             ),
             {
+                "tenant_id": tenant_id,
                 "key": key,
                 "account_id": account_id,
                 "kind": kind.value,
@@ -96,6 +98,13 @@ async def test_sticky_sessions_api_lists_metadata_and_purges_stale(async_client)
         updated_at_offset_seconds=600,
     )
     await _insert_sticky_session(
+        tenant_id="tenant:alpha",
+        key="tenant-prompt-cache-stale",
+        account_id=accounts[1].id,
+        kind=StickySessionKind.PROMPT_CACHE,
+        updated_at_offset_seconds=600,
+    )
+    await _insert_sticky_session(
         key="prompt-cache-fresh",
         account_id=accounts[0].id,
         kind=StickySessionKind.PROMPT_CACHE,
@@ -112,10 +121,11 @@ async def test_sticky_sessions_api_lists_metadata_and_purges_stale(async_client)
     assert response.status_code == 200
     payload = response.json()
     entries = {entry["key"]: entry for entry in payload["entries"]}
-    assert payload["total"] == 3
+    assert payload["total"] == 4
     assert payload["hasMore"] is False
 
     assert entries["prompt-cache-stale"]["kind"] == "prompt_cache"
+    assert entries["prompt-cache-stale"]["tenantId"] == LEGACY_STICKY_TENANT_ID
     assert entries["prompt-cache-stale"]["displayName"] == "sticky-a@example.com"
     assert entries["prompt-cache-stale"]["isStale"] is True
     assert entries["prompt-cache-stale"]["expiresAt"] is not None
@@ -129,13 +139,16 @@ async def test_sticky_sessions_api_lists_metadata_and_purges_stale(async_client)
     response = await async_client.get("/api/sticky-sessions", params={"staleOnly": "true"})
     assert response.status_code == 200
     stale_payload = response.json()
-    assert [entry["key"] for entry in stale_payload["entries"]] == ["prompt-cache-stale"]
-    assert stale_payload["total"] == 1
+    assert {entry["key"] for entry in stale_payload["entries"]} == {
+        "prompt-cache-stale",
+        "tenant-prompt-cache-stale",
+    }
+    assert stale_payload["total"] == 2
     assert stale_payload["hasMore"] is False
 
     response = await async_client.post("/api/sticky-sessions/purge", json={"staleOnly": True})
     assert response.status_code == 200
-    assert response.json()["deletedCount"] == 1
+    assert response.json()["deletedCount"] == 2
 
     response = await async_client.get("/api/sticky-sessions")
     assert response.status_code == 200
@@ -413,8 +426,8 @@ async def test_sticky_sessions_api_deletes_selected_identifiers(async_client):
     assert response.status_code == 200
     assert response.json()["deletedCount"] == 2
     assert response.json()["deleted"] == [
-        {"key": "shared-key", "kind": "prompt_cache"},
-        {"key": "folder/session", "kind": "sticky_thread"},
+        {"tenantId": LEGACY_STICKY_TENANT_ID, "key": "shared-key", "kind": "prompt_cache"},
+        {"tenantId": LEGACY_STICKY_TENANT_ID, "key": "folder/session", "kind": "sticky_thread"},
     ]
     assert response.json()["failed"] == []
 
@@ -449,12 +462,95 @@ async def test_sticky_sessions_api_reports_partial_failures_for_bulk_delete(asyn
     assert response.json() == {
         "deletedCount": 1,
         "deleted": [
-            {"key": "shared-key", "kind": "prompt_cache"},
+            {"tenantId": LEGACY_STICKY_TENANT_ID, "key": "shared-key", "kind": "prompt_cache"},
         ],
         "failed": [
-            {"key": "missing-key", "kind": "sticky_thread", "reason": "not_found"},
+            {
+                "tenantId": LEGACY_STICKY_TENANT_ID,
+                "key": "missing-key",
+                "kind": "sticky_thread",
+                "reason": "not_found",
+            },
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_sticky_sessions_api_exposes_and_deletes_exact_tenant_binding(async_client):
+    accounts = await _create_accounts()
+    await _set_affinity_ttl(60)
+    await _insert_sticky_session(
+        tenant_id="tenant:alpha",
+        key="tenant-shared-key",
+        account_id=accounts[0].id,
+        kind=StickySessionKind.CODEX_SESSION,
+        updated_at_offset_seconds=5,
+    )
+    await _insert_sticky_session(
+        tenant_id="tenant:beta",
+        key="tenant-shared-key",
+        account_id=accounts[1].id,
+        kind=StickySessionKind.CODEX_SESSION,
+        updated_at_offset_seconds=5,
+    )
+
+    response = await async_client.get(
+        "/api/sticky-sessions",
+        params={"keyQuery": "tenant-shared-key"},
+    )
+    assert response.status_code == 200
+    assert {(entry["tenantId"], entry["key"], entry["kind"]) for entry in response.json()["entries"]} == {
+        ("tenant:alpha", "tenant-shared-key", "codex_session"),
+        ("tenant:beta", "tenant-shared-key", "codex_session"),
+    }
+
+    scoped_filtered_delete = await async_client.post(
+        "/api/sticky-sessions/delete-filtered",
+        json={"tenantId": "tenant:alpha", "keyQuery": "tenant-shared-key"},
+    )
+    assert scoped_filtered_delete.status_code == 200
+    assert scoped_filtered_delete.json() == {"deletedCount": 1}
+
+    response = await async_client.delete(
+        "/api/sticky-sessions/codex_session/tenant-shared-key",
+        params={"tenantId": "tenant:beta"},
+    )
+    assert response.status_code == 200
+
+    response = await async_client.get(
+        "/api/sticky-sessions",
+        params={"keyQuery": "tenant-shared-key"},
+    )
+    assert response.status_code == 200
+    assert response.json()["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_sticky_sessions_api_delete_filtered_without_tenant_matches_global_list_scope(async_client):
+    accounts = await _create_accounts()
+    await _set_affinity_ttl(60)
+    for tenant_id, account in zip(("tenant:alpha", "tenant:beta"), accounts, strict=True):
+        await _insert_sticky_session(
+            tenant_id=tenant_id,
+            key="global-filtered-key",
+            account_id=account.id,
+            kind=StickySessionKind.CODEX_SESSION,
+            updated_at_offset_seconds=5,
+        )
+
+    response = await async_client.post(
+        "/api/sticky-sessions/delete-filtered",
+        json={"keyQuery": "global-filtered-key"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"deletedCount": 2}
+    remaining = await async_client.get(
+        "/api/sticky-sessions",
+        params={"keyQuery": "global-filtered-key"},
+    )
+    assert remaining.status_code == 200
+    assert remaining.json()["entries"] == []
 
 
 @pytest.mark.asyncio

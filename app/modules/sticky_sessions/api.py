@@ -4,7 +4,7 @@ from fastapi import APIRouter, Body, Depends, Query
 
 from app.core.auth.dependencies import set_dashboard_error_format, validate_dashboard_session
 from app.core.exceptions import DashboardNotFoundError
-from app.db.models import StickySessionKind
+from app.db.models import LEGACY_STICKY_TENANT_ID, StickySessionKind
 from app.dependencies import StickySessionsContext, get_sticky_sessions_context
 from app.modules.sticky_sessions.schemas import (
     StickySessionDeleteFailure,
@@ -31,6 +31,7 @@ router = APIRouter(
 
 @router.get("", response_model=StickySessionsListResponse)
 async def list_sticky_sessions(
+    tenant_id: str | None = Query(default=None, alias="tenantId", min_length=1, max_length=255),
     kind: StickySessionKind | None = Query(default=None),
     stale_only: bool = Query(default=False, alias="staleOnly"),
     account_query: str | None = Query(default=None, alias="accountQuery"),
@@ -42,6 +43,7 @@ async def list_sticky_sessions(
     context: StickySessionsContext = Depends(get_sticky_sessions_context),
 ) -> StickySessionsListResponse:
     result = await context.service.list_entries(
+        tenant_id=tenant_id,
         kind=kind,
         stale_only=stale_only,
         account_query=account_query,
@@ -54,6 +56,7 @@ async def list_sticky_sessions(
     return StickySessionsListResponse(
         entries=[
             StickySessionEntryResponse(
+                tenant_id=entry.tenant_id,
                 key=entry.key,
                 display_name=entry.display_name,
                 kind=entry.kind,
@@ -75,7 +78,7 @@ async def purge_sticky_sessions(
     payload: StickySessionsPurgeRequest = Body(default=StickySessionsPurgeRequest()),
     context: StickySessionsContext = Depends(get_sticky_sessions_context),
 ) -> StickySessionsPurgeResponse:
-    deleted_count = await context.service.purge_entries()
+    deleted_count = await context.service.purge_entries(tenant_id=payload.tenant_id)
     return StickySessionsPurgeResponse(deleted_count=deleted_count)
 
 
@@ -84,12 +87,22 @@ async def delete_sticky_sessions(
     payload: StickySessionsDeleteRequest,
     context: StickySessionsContext = Depends(get_sticky_sessions_context),
 ) -> StickySessionsDeleteResponse:
-    result = await context.service.delete_entries([(entry.key, entry.kind) for entry in payload.sessions])
+    result = await context.service.delete_entries(
+        [(entry.tenant_id, entry.key, entry.kind) for entry in payload.sessions]
+    )
     return StickySessionsDeleteResponse(
         deleted_count=result.deleted_count,
-        deleted=[StickySessionIdentifier(key=key, kind=kind) for key, kind in result.deleted],
+        deleted=[
+            StickySessionIdentifier(tenant_id=tenant_id, key=key, kind=kind) for tenant_id, key, kind in result.deleted
+        ],
         failed=[
-            StickySessionDeleteFailure(key=entry.key, kind=entry.kind, reason=entry.reason) for entry in result.failed
+            StickySessionDeleteFailure(
+                tenant_id=entry.tenant_id,
+                key=entry.key,
+                kind=entry.kind,
+                reason=entry.reason,
+            )
+            for entry in result.failed
         ],
     )
 
@@ -100,6 +113,7 @@ async def delete_filtered_sticky_sessions(
     context: StickySessionsContext = Depends(get_sticky_sessions_context),
 ) -> StickySessionsDeleteFilteredResponse:
     deleted_count = await context.service.delete_filtered_entries(
+        tenant_id=payload.tenant_id,
         stale_only=payload.stale_only,
         account_query=payload.account_query,
         key_query=payload.key_query,
@@ -111,9 +125,15 @@ async def delete_filtered_sticky_sessions(
 async def delete_sticky_session(
     kind: StickySessionKind,
     key: str,
+    tenant_id: str = Query(
+        default=LEGACY_STICKY_TENANT_ID,
+        alias="tenantId",
+        min_length=1,
+        max_length=255,
+    ),
     context: StickySessionsContext = Depends(get_sticky_sessions_context),
 ) -> StickySessionDeleteResponse:
-    deleted = await context.service.delete_entry(key, kind=kind)
+    deleted = await context.service.delete_entry(key, kind=kind, tenant_id=tenant_id)
     if not deleted:
         raise DashboardNotFoundError("Sticky session not found", code="sticky_session_not_found")
     return StickySessionDeleteResponse(status="deleted")

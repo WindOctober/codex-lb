@@ -70,7 +70,7 @@ class StickySessionCleanupScheduler:
                     settings = await settings_repo.get_or_create()
 
                     cutoff = utcnow() - timedelta(seconds=settings.openai_cache_affinity_max_age_seconds)
-                    deleted_count = await sticky_repo.purge_prompt_cache_before(cutoff)
+                    deleted_count = await sticky_repo.purge_prompt_cache_before(cutoff, tenant_id=None)
                     if deleted_count > 0:
                         logger.info("Purged stale prompt-cache sticky sessions deleted_count=%s", deleted_count)
             except Exception:

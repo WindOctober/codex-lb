@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from app.db.models import StickySessionKind
+from app.db.models import LEGACY_STICKY_TENANT_ID, StickySessionKind
 from app.modules.shared.schemas import DashboardModel
 
 StickySessionSortBy = Literal["updated_at", "created_at", "account", "key"]
@@ -13,6 +13,7 @@ StickySessionSortDir = Literal["asc", "desc"]
 
 
 class StickySessionEntryResponse(DashboardModel):
+    tenant_id: str
     key: str
     display_name: str
     kind: StickySessionKind
@@ -30,6 +31,7 @@ class StickySessionsListResponse(DashboardModel):
 
 
 class StickySessionIdentifier(DashboardModel):
+    tenant_id: str = Field(default=LEGACY_STICKY_TENANT_ID, min_length=1, max_length=255)
     key: str = Field(min_length=1)
     kind: StickySessionKind
 
@@ -43,9 +45,9 @@ class StickySessionsDeleteRequest(DashboardModel):
 
     @model_validator(mode="after")
     def validate_unique_sessions(self) -> "StickySessionsDeleteRequest":
-        seen: set[tuple[str, StickySessionKind]] = set()
+        seen: set[tuple[str, str, StickySessionKind]] = set()
         for session in self.sessions:
-            target = (session.key, session.kind)
+            target = (session.tenant_id, session.key, session.kind)
             if target in seen:
                 raise ValueError("duplicate sticky session targets are not allowed")
             seen.add(target)
@@ -53,6 +55,7 @@ class StickySessionsDeleteRequest(DashboardModel):
 
 
 class StickySessionDeleteFailure(DashboardModel):
+    tenant_id: str
     key: str
     kind: StickySessionKind
     reason: str
@@ -65,6 +68,7 @@ class StickySessionsDeleteResponse(DashboardModel):
 
 
 class StickySessionsDeleteFilteredRequest(DashboardModel):
+    tenant_id: str | None = Field(default=None, min_length=1, max_length=255)
     stale_only: bool = False
     account_query: str = ""
     key_query: str = ""
@@ -76,6 +80,7 @@ class StickySessionsDeleteFilteredResponse(DashboardModel):
 
 class StickySessionsPurgeRequest(DashboardModel):
     stale_only: Literal[True] = True
+    tenant_id: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class StickySessionsPurgeResponse(DashboardModel):

@@ -53,4 +53,5 @@ async def test_cleanup_once_purges_prompt_cache_only(monkeypatch) -> None:
         await scheduler._cleanup_once()
 
     sticky_repo.purge_prompt_cache_before.assert_called_once()
+    assert sticky_repo.purge_prompt_cache_before.call_args.kwargs == {"tenant_id": None}
     sticky_repo.purge_before.assert_not_called()

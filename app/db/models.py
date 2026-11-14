@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -48,6 +49,39 @@ class StickySessionKind(str, Enum):
     CODEX_SESSION = "codex_session"
     STICKY_THREAD = "sticky_thread"
     PROMPT_CACHE = "prompt_cache"
+
+
+LEGACY_STICKY_TENANT_ID = "legacy:shared"
+
+
+class CodexSessionRoutingClass(str, Enum):
+    UNESTABLISHED = "unestablished"
+    NON_KYC = "non_kyc"
+    KYC = "kyc"
+
+
+class CodexRiskRoutingMode(str, Enum):
+    CLASSIFY_ONCE = "classify_once"
+    REACTIVE_NON_KYC = "reactive_non_kyc"
+
+
+class CodexThreadActivityStatus(str, Enum):
+    INFERENCE_ACTIVE = "inference_active"
+    RECENTLY_SEEN = "recently_seen"
+    IDLE = "idle"
+    ENDED = "ended"
+    UNAVAILABLE = "unavailable"
+
+
+class CodexTurnDecisionState(str, Enum):
+    PENDING = "pending"
+    COMPLETE = "complete"
+
+
+class CodexTurnRiskVerdict(str, Enum):
+    ORDINARY = "ordinary"
+    RISKY = "risky"
+    INDETERMINATE = "indeterminate"
 
 
 class MailAccountProvider(str, Enum):
@@ -356,6 +390,12 @@ class SchedulerLeader(Base):
 class StickySession(Base):
     __tablename__ = "sticky_sessions"
 
+    tenant_id: Mapped[str] = mapped_column(
+        String(255),
+        primary_key=True,
+        default=LEGACY_STICKY_TENANT_ID,
+        server_default=text(f"'{LEGACY_STICKY_TENANT_ID}'"),
+    )
     key: Mapped[str] = mapped_column(String, primary_key=True)
     kind: Mapped[StickySessionKind] = mapped_column(
         SqlEnum(
@@ -456,6 +496,12 @@ class DashboardSettings(Base):
         server_default=true(),
         nullable=False,
     )
+    starred_account_override_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=false(),
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
@@ -485,6 +531,17 @@ class ApiKey(Base):
     enforced_reasoning_effort: Mapped[str | None] = mapped_column(String, nullable=True)
     enforced_service_tier: Mapped[str | None] = mapped_column(String, nullable=True)
     kyc_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    codex_risk_routing_mode: Mapped[CodexRiskRoutingMode] = mapped_column(
+        SqlEnum(
+            CodexRiskRoutingMode,
+            name="codex_risk_routing_mode",
+            validate_strings=True,
+            values_callable=_enum_values,
+        ),
+        default=CodexRiskRoutingMode.CLASSIFY_ONCE,
+        server_default=text("'classify_once'"),
+        nullable=False,
+    )
     account_assignment_scope_enabled: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -842,6 +899,299 @@ class HttpBridgeSessionAlias(Base):
     )
 
 
+class CodexSessionPolicy(Base):
+    __tablename__ = "codex_session_policies"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    tenant_scope: Mapped[str] = mapped_column(String(128), nullable=False)
+    root_identity_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    codex_risk_routing_mode: Mapped[CodexRiskRoutingMode] = mapped_column(
+        SqlEnum(
+            CodexRiskRoutingMode,
+            name="codex_risk_routing_mode",
+            validate_strings=True,
+            values_callable=_enum_values,
+        ),
+        default=CodexRiskRoutingMode.CLASSIFY_ONCE,
+        server_default=text("'classify_once'"),
+        nullable=False,
+    )
+    routing_class: Mapped[CodexSessionRoutingClass] = mapped_column(
+        SqlEnum(
+            CodexSessionRoutingClass,
+            name="codex_session_routing_class",
+            validate_strings=True,
+            values_callable=_enum_values,
+        ),
+        default=CodexSessionRoutingClass.UNESTABLISHED,
+        server_default=text("'unestablished'"),
+        nullable=False,
+    )
+    routing_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    established_account_id: Mapped[str | None] = mapped_column(
+        String,
+        ForeignKey("accounts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    established_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+    aliases: Mapped[list["CodexSessionAlias"]] = relationship(
+        "CodexSessionAlias",
+        back_populates="session_policy",
+        cascade="all, delete-orphan",
+    )
+    thread_activities: Mapped[list["CodexThreadActivity"]] = relationship(
+        "CodexThreadActivity",
+        back_populates="session_policy",
+        cascade="all, delete-orphan",
+    )
+    turn_decisions: Mapped[list["CodexTurnRiskDecision"]] = relationship(
+        "CodexTurnRiskDecision",
+        back_populates="session_policy",
+        cascade="all, delete-orphan",
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "tenant_scope",
+            name="uq_codex_session_policy_id_tenant",
+        ),
+        UniqueConstraint(
+            "tenant_scope",
+            "root_identity_key",
+            name="uq_codex_session_policy_tenant_root",
+        ),
+    )
+
+
+class CodexSessionAlias(Base):
+    __tablename__ = "codex_session_aliases"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    session_policy_id: Mapped[str] = mapped_column(
+        String(36),
+        nullable=False,
+    )
+    tenant_scope: Mapped[str] = mapped_column(String(128), nullable=False)
+    alias_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    alias_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    session_policy: Mapped[CodexSessionPolicy] = relationship(
+        "CodexSessionPolicy",
+        back_populates="aliases",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["session_policy_id", "tenant_scope"],
+            ["codex_session_policies.id", "codex_session_policies.tenant_scope"],
+            name="fk_codex_session_alias_policy_tenant",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "tenant_scope",
+            "alias_kind",
+            "alias_key",
+            name="uq_codex_session_alias_tenant_kind_key",
+        ),
+    )
+
+
+class CodexThreadActivity(Base):
+    __tablename__ = "codex_thread_activities"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    session_policy_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("codex_session_policies.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    thread_identity_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    parent_thread_identity_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    thread_source: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[CodexThreadActivityStatus] = mapped_column(
+        SqlEnum(
+            CodexThreadActivityStatus,
+            name="codex_thread_activity_status",
+            validate_strings=True,
+            values_callable=_enum_values,
+        ),
+        default=CodexThreadActivityStatus.RECENTLY_SEEN,
+        server_default=text("'recently_seen'"),
+        nullable=False,
+    )
+    activity_generation: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    active_turn_identity_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status_observed_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+    session_policy: Mapped[CodexSessionPolicy] = relationship(
+        "CodexSessionPolicy",
+        back_populates="thread_activities",
+    )
+    turn_decisions: Mapped[list["CodexTurnRiskDecision"]] = relationship(
+        "CodexTurnRiskDecision",
+        back_populates="thread_activity",
+        foreign_keys="CodexTurnRiskDecision.thread_activity_id",
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "session_policy_id",
+            name="uq_codex_thread_activity_id_session",
+        ),
+        UniqueConstraint(
+            "session_policy_id",
+            "thread_identity_key",
+            name="uq_codex_thread_activity_session_thread",
+        ),
+    )
+
+
+class CodexTurnRiskDecision(Base):
+    __tablename__ = "codex_turn_risk_decisions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    session_policy_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("codex_session_policies.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    thread_activity_id: Mapped[str] = mapped_column(
+        String(36),
+        nullable=False,
+    )
+    turn_identity_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    content_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[CodexTurnDecisionState] = mapped_column(
+        SqlEnum(
+            CodexTurnDecisionState,
+            name="codex_turn_decision_state",
+            validate_strings=True,
+            values_callable=_enum_values,
+        ),
+        default=CodexTurnDecisionState.PENDING,
+        server_default=text("'pending'"),
+        nullable=False,
+    )
+    verdict: Mapped[CodexTurnRiskVerdict | None] = mapped_column(
+        SqlEnum(
+            CodexTurnRiskVerdict,
+            name="codex_turn_risk_verdict",
+            validate_strings=True,
+            values_callable=_enum_values,
+        ),
+        nullable=True,
+    )
+    classifier_policy_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    classifier_model: Mapped[str] = mapped_column(String(255), nullable=False)
+    classifier_account_id: Mapped[str | None] = mapped_column(
+        String,
+        ForeignKey("accounts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    fencing_generation: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=func.now(),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+    session_policy: Mapped[CodexSessionPolicy] = relationship(
+        "CodexSessionPolicy",
+        back_populates="turn_decisions",
+    )
+    thread_activity: Mapped[CodexThreadActivity] = relationship(
+        "CodexThreadActivity",
+        back_populates="turn_decisions",
+        foreign_keys=[thread_activity_id],
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["thread_activity_id", "session_policy_id"],
+            ["codex_thread_activities.id", "codex_thread_activities.session_policy_id"],
+            name="fk_codex_turn_decision_thread_session",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "session_policy_id",
+            "turn_identity_key",
+            name="uq_codex_turn_decision_session_turn",
+        ),
+    )
+
+
 _PRIMARY_WINDOW_INDEX_EXPR = func.coalesce(UsageHistory.window, literal_column("'primary'"))
 
 Index("idx_usage_recorded_at", UsageHistory.recorded_at)
@@ -912,6 +1262,7 @@ Index("idx_mail_messages_unread_received", MailMessage.unread, MailMessage.recei
 Index("idx_mail_focus_rules_kind_value", MailFocusRule.kind, MailFocusRule.value)
 Index("idx_sticky_account", StickySession.account_id)
 Index("idx_sticky_kind_updated_at", StickySession.kind, StickySession.updated_at.desc())
+Index("idx_sticky_tenant_kind_updated_at", StickySession.tenant_id, StickySession.kind, StickySession.updated_at.desc())
 Index("idx_api_keys_hash", ApiKey.key_hash)
 Index("idx_api_key_accounts_account_id", ApiKeyAccountAssignment.account_id)
 Index("idx_account_groups_group_name", AccountGroupMembership.group_name)
@@ -934,6 +1285,42 @@ Index(
     HttpBridgeSessionAlias.alias_hash,
     HttpBridgeSessionAlias.api_key_scope,
 )
+Index(
+    "idx_codex_session_policy_tenant_last_seen",
+    CodexSessionPolicy.tenant_scope,
+    CodexSessionPolicy.last_seen_at.desc(),
+)
+Index(
+    "idx_codex_session_policy_active_inventory",
+    CodexSessionPolicy.ended_at,
+    CodexSessionPolicy.last_seen_at.desc(),
+    CodexSessionPolicy.id.desc(),
+)
+Index("idx_codex_session_policy_routing", CodexSessionPolicy.routing_class)
+Index("idx_codex_session_alias_session", CodexSessionAlias.session_policy_id)
+Index(
+    "idx_codex_thread_activity_session_status",
+    CodexThreadActivity.session_policy_id,
+    CodexThreadActivity.status,
+)
+Index("idx_codex_thread_activity_last_seen", CodexThreadActivity.last_seen_at.desc())
+Index(
+    "idx_codex_turn_decision_session_started",
+    CodexTurnRiskDecision.session_policy_id,
+    CodexTurnRiskDecision.started_at.desc(),
+)
+Index(
+    "idx_codex_turn_decision_session_latest",
+    CodexTurnRiskDecision.session_policy_id,
+    CodexTurnRiskDecision.started_at.desc(),
+    CodexTurnRiskDecision.id.desc(),
+)
+Index(
+    "idx_codex_turn_decision_state_lease",
+    CodexTurnRiskDecision.state,
+    CodexTurnRiskDecision.lease_expires_at,
+)
+Index("idx_codex_turn_decision_thread", CodexTurnRiskDecision.thread_activity_id)
 Index("ix_additional_usage_history_account_id", AdditionalUsageHistory.account_id)
 Index("ix_additional_usage_history_recorded_at", AdditionalUsageHistory.recorded_at)
 Index(

@@ -523,6 +523,13 @@ async def test_run_startup_migrations_drops_accounts_email_unique_with_non_casca
             ).scalar_one()
             assert gateway_safe_mode in (False, 0)
             assert "sticky_reallocation_budget_threshold_pct" in dashboard_columns
+            assert "starred_account_override_enabled" in dashboard_columns
+            starred_account_override_enabled = (
+                await session.execute(
+                    text("SELECT starred_account_override_enabled FROM dashboard_settings WHERE id=1")
+                )
+            ).scalar_one()
+            assert starred_account_override_enabled in (False, 0)
             sticky_budget_threshold = (
                 await session.execute(
                     text("SELECT sticky_reallocation_budget_threshold_pct FROM dashboard_settings WHERE id=1")
