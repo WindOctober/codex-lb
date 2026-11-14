@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 
@@ -45,7 +44,6 @@ class ModelRegistrySnapshot:
     models: dict[str, UpstreamModel]
     model_plans: dict[str, frozenset[str]]
     plan_models: dict[str, frozenset[str]]
-    fetched_at: float
 
 
 _BOOTSTRAP_WEBSOCKET_PREFERRED_MODEL_PATTERNS = (
@@ -77,6 +75,7 @@ _BOOTSTRAP_AVAILABLE_IN_PLANS = frozenset(
     {
         "plus",
         "pro",
+        "promax",
         "prolite",
         "team",
         "business",
@@ -149,6 +148,44 @@ def _bootstrap_model(
 
 
 _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
+    _bootstrap_model(
+        "gpt-6.1-sol",
+        "GPT-6.1 Sol",
+        priority=1,
+        context_window=272_000,
+        max_context_window=1_050_000,
+        reasoning_levels=_REASONING_LEVELS_MAX,
+        shell_type="unified_exec",
+        raw={
+            "additional_speed_tiers": ["fast"],
+            "service_tiers": [{"id": "priority", "name": "Fast", "description": "2x price"}],
+            "supports_image_detail_original": True,
+            "default_reasoning_summary": "none",
+            "apply_patch_tool_type": "freeform",
+            "web_search_tool_type": "text_and_image",
+            "effective_context_window_percent": 95,
+            "truncation_policy": {"mode": "tokens", "limit": 10_000},
+        },
+    ),
+    _bootstrap_model(
+        "gpt-6-sol",
+        "GPT-6 Sol",
+        priority=1,
+        context_window=272_000,
+        max_context_window=1_050_000,
+        reasoning_levels=(ReasoningLevel(effort="none", description="No reasoning"), *_REASONING_LEVELS_MAX),
+        shell_type="unified_exec",
+        raw={
+            "additional_speed_tiers": ["fast"],
+            "service_tiers": [{"id": "priority", "name": "Fast", "description": "2x price"}],
+            "supports_image_detail_original": True,
+            "default_reasoning_summary": "none",
+            "apply_patch_tool_type": "freeform",
+            "web_search_tool_type": "text_and_image",
+            "effective_context_window_percent": 95,
+            "truncation_policy": {"mode": "tokens", "limit": 10_000},
+        },
+    ),
     _bootstrap_model(
         "gpt-6-astra",
         "GPT-6-Astra",
@@ -266,10 +303,7 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
 
 
 class ModelRegistry:
-    def __init__(self, *, ttl_seconds: float = 300.0) -> None:
-        if ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be positive")
-        self._ttl_seconds = ttl_seconds
+    def __init__(self) -> None:
         self._snapshot: ModelRegistrySnapshot | None = None
         self._bootstrap_models: dict[str, UpstreamModel] = {model.slug: model for model in _BOOTSTRAP_STATIC_MODELS}
         self._lock = anyio.Lock()
@@ -308,11 +342,6 @@ class ModelRegistry:
             return bootstrap_model.prefer_websockets
 
         return any(fnmatchcase(normalized_slug, pattern) for pattern in _BOOTSTRAP_WEBSOCKET_PREFERRED_MODEL_PATTERNS)
-
-    def needs_refresh(self) -> bool:
-        if self._snapshot is None:
-            return True
-        return (time.monotonic() - self._snapshot.fetched_at) >= self._ttl_seconds
 
     async def update(self, per_plan_results: dict[str, list[UpstreamModel]]) -> None:
         if not per_plan_results:
@@ -362,7 +391,6 @@ class ModelRegistry:
                     models=models,
                     model_plans=frozen_model_plans,
                     plan_models=frozen_plan_models,
-                    fetched_at=time.monotonic(),
                 )
             except Exception:
                 self._snapshot = previous

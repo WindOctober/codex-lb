@@ -2519,7 +2519,6 @@ async def test_select_account_respects_registry_plan_filter_for_mapped_model(mon
                 models={},
                 model_plans={"gpt-5.3-codex-spark": frozenset({"pro"})},
                 plan_models={"pro": frozenset({"gpt-5.3-codex-spark"})},
-                fetched_at=0.0,
             ),
             plan_types_for_model=lambda _model: frozenset({"pro"}),
         ),

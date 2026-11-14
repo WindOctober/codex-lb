@@ -7,6 +7,8 @@ from app.core.openai.model_registry import ReasoningLevel, UpstreamModel, get_mo
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP_MODEL_SLUGS = {
+    "gpt-6.1-sol",
+    "gpt-6-sol",
     "gpt-6-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -333,13 +335,20 @@ async def test_model_context_window_no_override(async_client):
 
 
 @pytest.mark.asyncio
-async def test_astra_bootstrap_discovery_and_key_filtering(async_client):
+@pytest.mark.parametrize("model_slug", ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol"])
+async def test_astra_bootstrap_discovery_and_key_filtering(async_client, model_slug):
     registry = get_model_registry()
     registry._snapshot = None
     for endpoint in ("/backend-api/codex/models", "/v1/models", "/api/models"):
         response = await async_client.get(endpoint)
         assert response.status_code == 200
         payload = response.json()
+        field, identity = (
+            ("models", "slug")
+            if endpoint == "/backend-api/codex/models"
+            else (("data", "id") if endpoint == "/v1/models" else ("models", "id"))
+        )
+        assert model_slug in {model[identity] for model in payload[field]}
         if endpoint == "/backend-api/codex/models":
             astra = next(model for model in payload["models"] if model["slug"] == "gpt-6-astra")
             assert astra["max_context_window"] == 872_000
@@ -372,3 +381,4 @@ async def test_astra_bootstrap_discovery_and_key_filtering(async_client):
         response = await async_client.get(endpoint, headers=headers)
         assert response.status_code == 200
         assert "gpt-6-astra" not in {model[identity] for model in response.json()[field]}
+        assert model_slug not in {model[identity] for model in response.json()[field]}

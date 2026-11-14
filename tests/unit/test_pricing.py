@@ -6,16 +6,60 @@ from app.core.openai.models import ResponseUsage, ResponseUsageDetails
 from app.core.usage.pricing import (
     DEFAULT_MODEL_ALIASES,
     DEFAULT_PRICING_MODELS,
-    CostItem,
     ModelPrice,
     UsageTokens,
     calculate_cost_from_usage,
-    calculate_costs,
     get_pricing_for_model,
     resolve_model_alias,
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    ("model", "tier", "usage", "expected"),
+    [
+        ("gpt-6-sol", None, UsageTokens(100_000, 1_000), 0.21),
+        ("gpt-6-sol", None, UsageTokens(100_000, 1_000, cached_input_tokens=50_000), 0.12),
+        ("gpt-6-sol", None, UsageTokens(100_000, 1_000, cache_write_tokens=40_000), 0.23),
+        ("gpt-6-sol", None, UsageTokens(300_000, 1_000), 1.215),
+        ("gpt-6-sol", "priority", UsageTokens(100_000, 1_000), 0.42),
+        ("gpt-6-sol", "flex", UsageTokens(100_000, 1_000), 0.105),
+        ("gpt-6.1-sol", "default", UsageTokens(100_000, 1_000), 0.21),
+        ("gpt-6.1-sol", None, UsageTokens(100_000, 1_000, cached_input_tokens=50_000), 0.115),
+        ("gpt-6.1-sol", None, UsageTokens(100_000, 1_000, cache_write_tokens=40_000), 0.23),
+        ("gpt-6.1-sol", None, UsageTokens(272_000, 1_000, cached_input_tokens=272_000), 0.0372),
+        ("gpt-6.1-sol", None, UsageTokens(272_001, 1_000, cached_input_tokens=272_001), 0.0694002),
+        ("gpt-6.1-sol", "priority", UsageTokens(272_000, 1_000, cached_input_tokens=272_000), 0.0744),
+        ("gpt-6.1-sol", "priority", UsageTokens(272_001, 1_000, cached_input_tokens=272_001), 0.1388004),
+        ("gpt-6.1-sol", "fast", UsageTokens(272_001, 1_000, cached_input_tokens=272_001), 0.1388004),
+        ("gpt-6.1-sol", "flex", UsageTokens(272_000, 1_000, cached_input_tokens=272_000), 0.0186),
+        ("gpt-6.1-sol", "flex", UsageTokens(272_001, 1_000, cached_input_tokens=272_001), 0.0347001),
+        (
+            "gpt-6.1-sol",
+            None,
+            UsageTokens(300_000, 1_000, cached_input_tokens=100_000, cache_write_tokens=40_000),
+            0.875,
+        ),
+    ],
+)
+def test_sol_pricing(model: str, tier: str | None, usage: UsageTokens, expected: float) -> None:
+    resolved = get_pricing_for_model(model)
+    assert resolved is not None
+    assert calculate_cost_from_usage(usage, resolved[1], service_tier=tier) == pytest.approx(expected)
+
+
+def test_sol_pricing_aliases_do_not_overlap() -> None:
+    for alias, canonical, cached_rate in (
+        ("gpt-6-sol-2026-09-22", "gpt-6-sol", 0.2),
+        ("gpt-6.1-sol-2026-09-29", "gpt-6.1-sol", 0.1),
+    ):
+        resolved = get_pricing_for_model(alias)
+        assert resolved is not None
+        assert resolved[0] == canonical
+        assert resolved[1].cached_input_per_1m == cached_rate
+    for unknown in ("gpt-6-unknown", "gpt-6.1-unknown", "gpt-6.2-sol"):
+        assert get_pricing_for_model(unknown) is None
 
 
 def test_resolve_model_alias_longest_match():
@@ -387,29 +431,3 @@ def test_calculate_cost_from_usage_gpt_5_4_nano():
 
     expected = (900_000 / 1_000_000) * 0.20 + (100_000 / 1_000_000) * 0.02 + (1_000_000 / 1_000_000) * 1.25
     assert cost == pytest.approx(expected)
-
-
-def test_calculate_costs_aggregates_by_model():
-    items = [
-        CostItem(model="gpt-5.1", usage=UsageTokens(input_tokens=1000.0, output_tokens=1000.0)),
-        CostItem(model="gpt-5.1-variant", usage=UsageTokens(input_tokens=2000.0, output_tokens=1000.0)),
-    ]
-    result = calculate_costs(items, DEFAULT_PRICING_MODELS, DEFAULT_MODEL_ALIASES)
-    assert result.currency == "USD"
-    by_model = {entry.model: entry.usd for entry in result.by_model}
-    assert "gpt-5.1" in by_model
-    assert by_model["gpt-5.1"] > 0
-
-
-def test_calculate_costs_uses_service_tier():
-    items = [
-        CostItem(
-            model="gpt-5.4",
-            service_tier="priority",
-            usage=UsageTokens(input_tokens=1_000_000.0, output_tokens=1_000_000.0),
-        ),
-    ]
-
-    result = calculate_costs(items, DEFAULT_PRICING_MODELS, DEFAULT_MODEL_ALIASES)
-
-    assert result.total_usd_7d == pytest.approx(35.0)

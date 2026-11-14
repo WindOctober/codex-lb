@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 
 import pytest
@@ -10,6 +9,8 @@ from app.core.openai.model_registry import ModelRegistry, ReasoningLevel, Upstre
 pytestmark = pytest.mark.unit
 
 BOOTSTRAP_MODEL_SLUGS = {
+    "gpt-6.1-sol",
+    "gpt-6-sol",
     "gpt-6-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -24,6 +25,7 @@ BOOTSTRAP_MODEL_SLUGS = {
 EXPECTED_CORE_MODEL_PLANS = {
     "plus",
     "pro",
+    "promax",
     "prolite",
     "team",
     "business",
@@ -67,36 +69,56 @@ def _model_with_support(slug: str, *, supported_in_api: bool) -> UpstreamModel:
 
 @pytest.mark.asyncio
 async def test_initial_snapshot_is_none():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     assert registry.get_snapshot() is None
 
 
 @pytest.mark.asyncio
 async def test_plan_types_for_model_returns_none_when_uninitialized():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     result = registry.plan_types_for_model("some-model")
     assert result is None
 
 
 def test_plan_types_for_model_uses_bootstrap_when_uninitialized():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
 
     assert registry.plan_types_for_model("gpt-5.6-sol") is not None
     assert registry.plan_types_for_model("gpt-5.4") == EXPECTED_CORE_MODEL_PLANS
     assert registry.plan_types_for_model("GPT-5.4") == EXPECTED_CORE_MODEL_PLANS
 
 
+@pytest.mark.parametrize("slug", sorted(BOOTSTRAP_MODEL_SLUGS))
+def test_bootstrap_models_include_raw_promax_plan(slug):
+    registry = ModelRegistry()
+    assert "promax" in registry.plan_types_for_model(slug)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_promax", [False, True])
+async def test_dynamic_catalog_does_not_infer_promax_from_pro(include_promax):
+    registry = ModelRegistry()
+    plans = {"pro": [_model("gpt-6.1-sol")]}
+    if include_promax:
+        plans["promax"] = [_model("gpt-6.1-sol")]
+    await registry.update(plans)
+    assert ("promax" in registry.plan_types_for_model("gpt-6.1-sol")) is include_promax
+
+
 @pytest.mark.asyncio
 async def test_plan_types_for_model_returns_empty_for_unknown_model():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     await registry.update({"plus": [_model("model-a")]})
     result = registry.plan_types_for_model("unknown-model")
     assert result == frozenset()
+    assert set(registry.get_models_with_fallback()) == {"model-a"}
+    for slug in ("gpt-6-sol", "gpt-6.1-sol"):
+        assert registry.plan_types_for_model(slug) == frozenset()
 
 
 @pytest.mark.asyncio
 async def test_plan_types_for_model_returns_plans():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     await registry.update(
         {
             "plus": [_model("model-a"), _model("model-b")],
@@ -111,7 +133,7 @@ async def test_plan_types_for_model_returns_plans():
 
 @pytest.mark.asyncio
 async def test_prefers_websockets_uses_snapshot_value():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     preferred = replace(_model("model-ws"), prefer_websockets=True)
     await registry.update({"plus": [preferred]})
 
@@ -120,7 +142,7 @@ async def test_prefers_websockets_uses_snapshot_value():
 
 
 def test_prefers_websockets_uses_bootstrap_fallback_when_uninitialized():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
 
     assert registry.prefers_websockets("gpt-5.6-sol") is True
     assert registry.prefers_websockets("gpt-5.5") is True
@@ -130,7 +152,7 @@ def test_prefers_websockets_uses_bootstrap_fallback_when_uninitialized():
 
 
 def test_bootstrap_models_include_current_codex_catalog():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     models = registry.get_models_with_fallback()
 
     assert set(models) == BOOTSTRAP_MODEL_SLUGS
@@ -156,9 +178,29 @@ def test_bootstrap_models_include_current_codex_catalog():
     assert auto_review.available_in_plans == EXPECTED_CORE_MODEL_PLANS
 
 
+@pytest.mark.parametrize(
+    ("slug", "display_name", "efforts"),
+    [
+        ("gpt-6-sol", "GPT-6 Sol", {"none", "low", "medium", "high", "xhigh", "max"}),
+        ("gpt-6.1-sol", "GPT-6.1 Sol", {"low", "medium", "high", "xhigh", "max"}),
+    ],
+)
+def test_sol_catalog_metadata(slug: str, display_name: str, efforts: set[str]) -> None:
+    registry = ModelRegistry()
+    sol = registry.get_models_with_fallback()[slug]
+    assert sol.display_name == display_name
+    assert sol.context_window == 272_000
+    assert sol.raw["max_context_window"] == 1_050_000
+    assert sol.default_reasoning_level == "medium"
+    assert {level.effort for level in sol.supported_reasoning_levels} == efforts
+    assert sol.input_modalities == ("text", "image")
+    assert sol.supported_in_api
+    assert registry.prefers_websockets(slug)
+
+
 @pytest.mark.asyncio
 async def test_update_merges_models_across_plans():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     await registry.update(
         {
             "plus": [_model("shared"), _model("plus-only")],
@@ -175,7 +217,7 @@ async def test_update_merges_models_across_plans():
 
 @pytest.mark.asyncio
 async def test_partial_update_preserves_stale_plans():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
 
     # First full update with both plans
     await registry.update(
@@ -207,43 +249,11 @@ async def test_partial_update_preserves_stale_plans():
     assert "plus" in snapshot.model_plans["plus-new"]
 
 
-def test_needs_refresh_true_initially():
-    registry = ModelRegistry(ttl_seconds=60.0)
-    assert registry.needs_refresh() is True
-
-
-@pytest.mark.asyncio
-async def test_needs_refresh_false_after_update():
-    registry = ModelRegistry(ttl_seconds=60.0)
-    await registry.update({"plus": [_model("a")]})
-    assert registry.needs_refresh() is False
-
-
-@pytest.mark.asyncio
-async def test_needs_refresh_true_after_ttl(monkeypatch):
-    registry = ModelRegistry(ttl_seconds=1.0)
-    await registry.update({"plus": [_model("a")]})
-    assert registry.needs_refresh() is False
-
-    # Simulate time passage by adjusting fetched_at
-    snapshot = registry.get_snapshot()
-    assert snapshot is not None
-    snapshot.fetched_at = time.monotonic() - 2.0
-    assert registry.needs_refresh() is True
-
-
 @pytest.mark.asyncio
 async def test_empty_update_is_noop():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     await registry.update({})
     assert registry.get_snapshot() is None
-
-
-def test_ttl_must_be_positive():
-    with pytest.raises(ValueError, match="positive"):
-        ModelRegistry(ttl_seconds=0)
-    with pytest.raises(ValueError, match="positive"):
-        ModelRegistry(ttl_seconds=-1.0)
 
 
 def test_is_public_model_requires_supported_in_api_true():
@@ -257,7 +267,7 @@ def test_is_public_model_requires_supported_in_api_true():
 
 @pytest.mark.asyncio
 async def test_plan_models_reverse_index():
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     await registry.update(
         {
             "plus": [_model("a"), _model("b")],

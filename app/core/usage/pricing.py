@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from typing import Iterable, Mapping
+from typing import Mapping
 
 from app.core.openai.models import ResponseUsage, normalize_response_usage
-from app.core.usage.types import UsageCostByModel, UsageCostSummary
 
 
 @dataclass(frozen=True)
@@ -26,6 +24,7 @@ class ModelPrice:
     long_context_output_per_1m: float | None = None
     long_context_cached_input_per_1m: float | None = None
     cache_write_multiplier: float = 1.0
+    priority_uses_long_context_rates: bool = False
 
 
 @dataclass(frozen=True)
@@ -34,19 +33,6 @@ class UsageTokens:
     output_tokens: float
     cached_input_tokens: float = 0.0
     cache_write_tokens: float = 0.0
-
-
-@dataclass(frozen=True)
-class CostItem:
-    model: str
-    usage: UsageTokens
-    service_tier: str | None = None
-
-
-def _as_number(value: int | float | None) -> float | None:
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
 
 
 def _normalize_usage(usage: UsageTokens | ResponseUsage | None) -> UsageTokens | None:
@@ -73,6 +59,39 @@ def _normalize_usage(usage: UsageTokens | ResponseUsage | None) -> UsageTokens |
 
 
 DEFAULT_PRICING_MODELS: dict[str, ModelPrice] = {
+    "gpt-6.1-sol": ModelPrice(
+        input_per_1m=2.0,
+        cached_input_per_1m=0.1,
+        output_per_1m=10.0,
+        priority_input_per_1m=4.0,
+        priority_cached_input_per_1m=0.2,
+        priority_output_per_1m=20.0,
+        flex_input_per_1m=1.0,
+        flex_cached_input_per_1m=0.05,
+        flex_output_per_1m=5.0,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_1m=4.0,
+        long_context_cached_input_per_1m=0.2,
+        long_context_output_per_1m=15.0,
+        cache_write_multiplier=1.25,
+        priority_uses_long_context_rates=True,
+    ),
+    "gpt-6-sol": ModelPrice(
+        input_per_1m=2.0,
+        cached_input_per_1m=0.2,
+        output_per_1m=10.0,
+        priority_input_per_1m=4.0,
+        priority_cached_input_per_1m=0.4,
+        priority_output_per_1m=20.0,
+        flex_input_per_1m=1.0,
+        flex_cached_input_per_1m=0.1,
+        flex_output_per_1m=5.0,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_1m=4.0,
+        long_context_cached_input_per_1m=0.4,
+        long_context_output_per_1m=15.0,
+        cache_write_multiplier=1.25,
+    ),
     "gpt-6-astra": ModelPrice(
         input_per_1m=10.0,
         cached_input_per_1m=1.0,
@@ -313,6 +332,8 @@ DEFAULT_PRICING_MODELS: dict[str, ModelPrice] = {
 }
 
 DEFAULT_MODEL_ALIASES: dict[str, str] = {
+    "gpt-6.1-sol-*": "gpt-6.1-sol",
+    "gpt-6-sol-*": "gpt-6-sol",
     "gpt-6-astra-*": "gpt-6-astra",
     "gpt-5.6": "gpt-5.6-sol",
     "gpt-5.6-sol*": "gpt-5.6-sol",
@@ -426,6 +447,8 @@ def _effective_rates(
                 if price.priority_cached_input_per_1m is not None
                 else price.priority_input_per_1m
             )
+            if is_long_context and price.priority_uses_long_context_rates:
+                return price.priority_input_per_1m * 2.0, priority_cached * 2.0, price.priority_output_per_1m * 1.5
             return price.priority_input_per_1m, priority_cached, price.priority_output_per_1m
         if price.priority_multiplier is not None:
             input_rate *= price.priority_multiplier
@@ -477,36 +500,4 @@ def calculate_cost_from_usage(
         + (normalized.cache_write_tokens / 1_000_000) * input_rate * max(0.0, price.cache_write_multiplier - 1.0)
         + (normalized.cached_input_tokens / 1_000_000) * cached_rate
         + (normalized.output_tokens / 1_000_000) * output_rate
-    )
-
-
-def calculate_costs(
-    items: Iterable[CostItem],
-    pricing: Mapping[str, ModelPrice] | None = None,
-    aliases: Mapping[str, str] | None = None,
-) -> UsageCostSummary:
-    pricing = pricing or DEFAULT_PRICING_MODELS
-    aliases = aliases or DEFAULT_MODEL_ALIASES
-
-    totals: dict[str, float] = defaultdict(float)
-    total_usd = 0.0
-
-    for item in items:
-        model = item.model
-        usage = item.usage
-        resolved = get_pricing_for_model(model, pricing, aliases)
-        if not resolved:
-            continue
-        canonical, price = resolved
-        cost = calculate_cost_from_usage(usage, price, service_tier=item.service_tier)
-        if cost is None:
-            continue
-        totals[canonical] += cost
-        total_usd += cost
-
-    by_model = [UsageCostByModel(model=model, usd=round(value, 6)) for model, value in sorted(totals.items())]
-    return UsageCostSummary(
-        currency="USD",
-        total_usd_7d=round(total_usd, 6),
-        by_model=by_model,
     )

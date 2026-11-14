@@ -251,6 +251,21 @@ def test_responses_to_payload_canonicalizes_tool_order_and_object_keys():
     assert list(parameters.keys()) == ["properties", "required", "type"]
 
 
+@pytest.mark.parametrize(("model", "effort"), [("gpt-6-sol", "none"), ("gpt-6.1-sol", "max")])
+def test_sol_request_preserves_reasoning_and_cache_controls(model: str, effort: str) -> None:
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": model,
+            "input": "Reply OK",
+            "reasoning": {"effort": effort},
+            "prompt_cache_options": {"mode": "explicit"},
+        }
+    ).to_payload()
+    assert payload["model"] == model
+    assert payload["reasoning"] == {"effort": effort}
+    assert payload["prompt_cache_options"] == {"mode": "explicit"}
+
+
 def test_openai_compatible_reasoning_aliases_are_normalized():
     payload = {
         "model": "gpt-5.1",

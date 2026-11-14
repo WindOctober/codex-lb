@@ -35,7 +35,7 @@ def _model(slug: str) -> UpstreamModel:
 @pytest.mark.asyncio
 async def test_concurrent_updates_are_serialized():
     """Test that concurrent updates to the registry are properly serialized by the lock."""
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
 
     # Create 10 concurrent update tasks with different model data
     async def update_with_model(index: int) -> None:
@@ -67,7 +67,7 @@ async def test_concurrent_updates_are_serialized():
 @pytest.mark.asyncio
 async def test_concurrent_updates_with_overlapping_models():
     """Test concurrent updates with overlapping model data to ensure consistency."""
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
 
     # Create initial state
     await registry.update({"plus": [_model("shared"), _model("initial")]})
@@ -101,7 +101,7 @@ async def test_concurrent_updates_with_overlapping_models():
 @pytest.mark.asyncio
 async def test_concurrent_updates_preserve_stale_plans():
     """Test that concurrent updates properly preserve stale plan data."""
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
 
     # Initial state with multiple plans
     await registry.update(
