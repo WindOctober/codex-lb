@@ -182,14 +182,12 @@ def test_init_tracing_returns_false_when_opentelemetry_is_unavailable(monkeypatc
     monkeypatch.setattr(builtins, "__import__", raising_import)
 
     assert otel.init_tracing() is False
-    assert otel.is_initialized() is False
 
 
 def test_init_tracing_returns_true_when_opentelemetry_modules_are_available(monkeypatch: pytest.MonkeyPatch):
     state = _install_fake_otel(monkeypatch)
 
     assert otel.init_tracing(service_name="codex-lb", endpoint="http://collector:4317") is True
-    assert otel.is_initialized() is True
     assert state.provider is not None
     assert len(state.provider.processors) == 1
     assert state.exporter_endpoint == "http://collector:4317"

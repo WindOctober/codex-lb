@@ -103,7 +103,3 @@ def classify_risk(risk: float) -> Literal["safe", "warning", "danger", "critical
     if risk >= RISK_WARNING:
         return "warning"
     return "safe"
-
-
-def aggregate_risks(risks: list[float]) -> float:
-    return max(risks) if risks else 0.0

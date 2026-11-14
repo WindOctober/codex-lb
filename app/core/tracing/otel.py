@@ -84,10 +84,6 @@ def init_tracing(service_name: str = "codex-lb", endpoint: str = "", app: FastAP
         return False
 
 
-def is_initialized() -> bool:
-    return _otel_initialized
-
-
 def get_current_trace_id() -> str | None:
     try:
         trace = import_module("opentelemetry.trace")

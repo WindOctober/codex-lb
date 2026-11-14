@@ -118,24 +118,7 @@ def _is_server_error(exc: Exception) -> bool:
     return True
 
 
-_circuit_breaker: CircuitBreaker | None = None
 _account_circuit_breakers: dict[str, CircuitBreaker] = {}
-
-
-def get_circuit_breaker(settings: Settings | None = None) -> CircuitBreaker | None:
-    global _circuit_breaker
-
-    if settings is None:
-        return _circuit_breaker
-
-    enabled = getattr(settings, "circuit_breaker_enabled", False)
-    if enabled and _circuit_breaker is None:
-        _circuit_breaker = CircuitBreaker(
-            failure_threshold=getattr(settings, "circuit_breaker_failure_threshold", 5),
-            recovery_timeout_seconds=getattr(settings, "circuit_breaker_recovery_timeout_seconds", 60),
-        )
-
-    return _circuit_breaker if enabled else None
 
 
 def get_circuit_breaker_for_account(

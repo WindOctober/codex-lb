@@ -4,7 +4,6 @@ import pytest
 
 from app.core.usage.depletion import (
     EWMAState,
-    aggregate_risks,
     classify_risk,
     compute_burn_rate,
     compute_depletion_risk,
@@ -218,19 +217,3 @@ def test_classify_risk_danger() -> None:
 def test_classify_risk_critical() -> None:
     assert classify_risk(0.95) == "critical"
     assert classify_risk(1.0) == "critical"
-
-
-def test_aggregate_risks_max() -> None:
-    assert aggregate_risks([0.3, 0.8, 0.5]) == pytest.approx(0.8)
-
-
-def test_aggregate_risks_empty() -> None:
-    assert aggregate_risks([]) == pytest.approx(0.0)
-
-
-def test_aggregate_risks_single() -> None:
-    assert aggregate_risks([0.7]) == pytest.approx(0.7)
-
-
-def test_aggregate_risks_all_zero() -> None:
-    assert aggregate_risks([0.0, 0.0, 0.0]) == pytest.approx(0.0)

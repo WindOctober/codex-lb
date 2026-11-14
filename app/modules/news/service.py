@@ -1088,9 +1088,6 @@ class NewsService:
             prepared.append(base)
         return prepared
 
-    def _filter_new_items(self, items: list[dict[str, Any]], novelty_flags: list[bool]) -> list[dict[str, Any]]:
-        return [item for index, item in enumerate(items) if index >= len(novelty_flags) or novelty_flags[index]]
-
     def _filter_new_or_latest_rumor_items(
         self,
         items: list[dict[str, Any]],
