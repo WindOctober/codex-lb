@@ -24,15 +24,14 @@ This repo uses **OpenSpec as the primary workflow and SSOT** for change-driven d
 1) Find the relevant spec(s) in `openspec/specs/**` and treat them as source-of-truth.
 2) If the work changes behavior, requirements, contracts, or schema: create an OpenSpec change in `openspec/changes/**` first (proposal -> tasks).
 3) Implement the tasks; keep code + specs in sync (update `spec.md` as needed).
-4) Validate specs locally: `openspec validate --specs`
-5) When done: verify + archive the change (do not archive unverified changes).
+
+Archiving is not part of the default workflow and is not required for completion.
 
 ### Source of Truth
 
 - **Specs/Design/Tasks (SSOT)**: `openspec/`
   - Active changes: `openspec/changes/<change>/`
   - Main specs: `openspec/specs/<capability>/spec.md`
-  - Archived changes: `openspec/changes/archive/YYYY-MM-DD-<change>/`
 
 ## Documentation & Release Notes
 
@@ -55,9 +54,7 @@ Prompting cue (use when writing docs):
 - Create artifacts (step): `/opsx:continue <change>`
 - Create artifacts (fast): `/opsx:ff <change>`
 - Implement tasks: `/opsx:apply <change>`
-- Verify before archive: `/opsx:verify <change>`
 - Sync delta specs → main specs: `/opsx:sync <change>`
-- Archive: `/opsx:archive <change>`
 
 ## Local codex-lb Change Safety
 
