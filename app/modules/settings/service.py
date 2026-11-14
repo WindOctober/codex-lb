@@ -18,6 +18,7 @@ class DashboardSettingsData:
     http_responses_session_bridge_gateway_safe_mode: bool
     sticky_reallocation_budget_threshold_pct: float
     kyc_routing_enforcement_enabled: bool
+    starred_account_override_enabled: bool
     import_without_overwrite: bool
     totp_required_on_login: bool
     totp_configured: bool
@@ -36,6 +37,7 @@ class DashboardSettingsUpdateData:
     http_responses_session_bridge_gateway_safe_mode: bool
     sticky_reallocation_budget_threshold_pct: float
     kyc_routing_enforcement_enabled: bool
+    starred_account_override_enabled: bool
     import_without_overwrite: bool
     totp_required_on_login: bool
     api_key_auth_enabled: bool
@@ -61,6 +63,7 @@ class SettingsService:
             http_responses_session_bridge_gateway_safe_mode=row.http_responses_session_bridge_gateway_safe_mode,
             sticky_reallocation_budget_threshold_pct=row.sticky_reallocation_budget_threshold_pct,
             kyc_routing_enforcement_enabled=bool(getattr(row, "kyc_routing_enforcement_enabled", True)),
+            starred_account_override_enabled=bool(getattr(row, "starred_account_override_enabled", False)),
             import_without_overwrite=row.import_without_overwrite,
             totp_required_on_login=row.totp_required_on_login,
             totp_configured=row.totp_secret_encrypted is not None,
@@ -84,6 +87,7 @@ class SettingsService:
             http_responses_session_bridge_gateway_safe_mode=payload.http_responses_session_bridge_gateway_safe_mode,
             sticky_reallocation_budget_threshold_pct=payload.sticky_reallocation_budget_threshold_pct,
             kyc_routing_enforcement_enabled=payload.kyc_routing_enforcement_enabled,
+            starred_account_override_enabled=payload.starred_account_override_enabled,
             import_without_overwrite=payload.import_without_overwrite,
             totp_required_on_login=payload.totp_required_on_login,
             api_key_auth_enabled=payload.api_key_auth_enabled,
@@ -101,6 +105,7 @@ class SettingsService:
             http_responses_session_bridge_gateway_safe_mode=row.http_responses_session_bridge_gateway_safe_mode,
             sticky_reallocation_budget_threshold_pct=row.sticky_reallocation_budget_threshold_pct,
             kyc_routing_enforcement_enabled=bool(getattr(row, "kyc_routing_enforcement_enabled", True)),
+            starred_account_override_enabled=bool(getattr(row, "starred_account_override_enabled", False)),
             import_without_overwrite=row.import_without_overwrite,
             totp_required_on_login=row.totp_required_on_login,
             totp_configured=row.totp_secret_encrypted is not None,

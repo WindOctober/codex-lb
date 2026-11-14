@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse
 
 from app.core.bootstrap import ensure_auto_bootstrap_token, log_bootstrap_token
 from app.core.clients.http import close_http_client, init_http_client
-from app.core.config.settings import _bridge_advertise_hostname_is_replica_specific, get_settings
+from app.core.config.settings import _bridge_advertise_hostname_is_replica_specific, _parse_port_value, get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.egress import close_upstream_egress_runtime, init_upstream_egress_runtime
 from app.core.handlers import add_exception_handlers
@@ -545,16 +545,6 @@ def _local_api_port() -> int | None:
     port = _parse_port_value(raw.strip()) if raw is not None else None
     if port is None:
         port = _port_from_argv()
-    return port
-
-
-def _parse_port_value(raw: str) -> int | None:
-    try:
-        port = int(raw)
-    except ValueError:
-        return None
-    if port <= 0:
-        return None
     return port
 
 

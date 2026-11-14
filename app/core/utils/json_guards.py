@@ -16,3 +16,14 @@ def is_json_dict(value: object) -> TypeGuard[dict[str, JsonValue]]:
 
 def is_json_list(value: object) -> TypeGuard[list[JsonValue]]:
     return isinstance(value, list)
+
+
+def coerce_json_number(value: JsonValue) -> int | float | None:
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None

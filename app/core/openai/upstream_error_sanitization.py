@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
+from hashlib import sha256
 from typing import cast
 
 from app.core.errors import OpenAIErrorEnvelope
 from app.core.types import JsonValue
+from app.core.utils.json_guards import is_json_dict, is_json_mapping
 
 _PUBLIC_UPSTREAM_ERROR_CODES = frozenset(
     {
@@ -63,6 +67,181 @@ _PUBLIC_RATE_LIMIT_PLAN_TYPES = frozenset(
         "team",
     }
 )
+
+_SAFE_DIAGNOSTIC_TOKEN = re.compile(r"[a-z][a-z0-9_.:-]{0,63}")
+_IPV4_DIAGNOSTIC_TOKEN = re.compile(r"(?:^|[^0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]{1,5})?(?:$|[^0-9])")
+_UPSTREAM_ERROR_CATEGORY_TERMS: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "context_limit",
+        frozenset(
+            {
+                "context length",
+                "context window",
+                "maximum context",
+                "max context",
+                "too many tokens",
+                "token limit",
+            }
+        ),
+    ),
+    (
+        "rate_limit",
+        frozenset({"rate limit", "rate_limit", "quota", "usage limit", "usage_limit"}),
+    ),
+    (
+        "capacity",
+        frozenset(
+            {
+                "capacity",
+                "overload",
+                "overloaded",
+                "too many requests",
+                "server is busy",
+                "server_is_overloaded",
+            }
+        ),
+    ),
+    (
+        "timeout",
+        frozenset({"timeout", "timed out", "deadline", "upstream_connect_timeout"}),
+    ),
+    (
+        "authentication",
+        frozenset(
+            {
+                "authentication",
+                "invalid api key",
+                "invalid_api_key",
+                "refresh token",
+                "refresh_token",
+            }
+        ),
+    ),
+    (
+        "permission",
+        frozenset({"forbidden", "permission", "insufficient_permissions"}),
+    ),
+    (
+        "policy",
+        frozenset({"cyber", "policy", "safety", "content filter", "content_filter"}),
+    ),
+    (
+        "invalid_request",
+        frozenset(
+            {
+                "invalid request",
+                "invalid_request",
+                "unsupported",
+                "malformed",
+                "schema",
+                "previous response",
+                "previous_response",
+            }
+        ),
+    ),
+    (
+        "availability",
+        frozenset(
+            {
+                "unavailable",
+                "connect-to",
+                "connection failed",
+                "connection reset",
+                "network",
+                "stream incomplete",
+                "stream_incomplete",
+            }
+        ),
+    ),
+    (
+        "model_internal",
+        frozenset({"model error", "model_error", "internal error", "internal_error", "server_error"}),
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class UpstreamErrorDiagnostics:
+    category: str
+    provider_code: str
+    provider_type: str
+    fingerprint: str
+    message_length: int
+
+    def summary(self) -> str:
+        return (
+            f"category={self.category} provider_code={self.provider_code} "
+            f"provider_type={self.provider_type} fingerprint={self.fingerprint} "
+            f"message_length={self.message_length}"
+        )
+
+
+def _diagnostic_token(value: JsonValue) -> str:
+    if not isinstance(value, str):
+        return "missing"
+    candidate = value.strip().lower()
+    if not candidate:
+        return "missing"
+    if _SAFE_DIAGNOSTIC_TOKEN.fullmatch(candidate) and _IPV4_DIAGNOSTIC_TOKEN.search(candidate) is None:
+        return candidate
+    digest = sha256(candidate.encode("utf-8")).hexdigest()
+    return f"sha256:{digest[:16]}"
+
+
+def _upstream_error_category(*, code: str, error_type: str, message: str) -> str:
+    searchable = f"{code} {error_type} {message}"
+    for category, terms in _UPSTREAM_ERROR_CATEGORY_TERMS:
+        if any(term in searchable for term in terms):
+            return category
+    return "unknown"
+
+
+def upstream_error_diagnostics(error: Mapping[str, JsonValue]) -> UpstreamErrorDiagnostics:
+    raw_code = error.get("code")
+    raw_type = error.get("type")
+    raw_message = error.get("message")
+    normalized_code = raw_code.strip().lower() if isinstance(raw_code, str) else ""
+    normalized_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    normalized_message = " ".join(raw_message.lower().split()) if isinstance(raw_message, str) else ""
+    fingerprint_material = "\x1f".join((normalized_code, normalized_type, normalized_message))
+    fingerprint = sha256(fingerprint_material.encode("utf-8")).hexdigest()
+    return UpstreamErrorDiagnostics(
+        category=_upstream_error_category(
+            code=normalized_code,
+            error_type=normalized_type,
+            message=normalized_message,
+        ),
+        provider_code=_diagnostic_token(raw_code),
+        provider_type=_diagnostic_token(raw_type),
+        fingerprint=f"sha256:{fingerprint[:16]}",
+        message_length=len(normalized_message),
+    )
+
+
+def upstream_error_diagnostics_from_event_payload(
+    payload: Mapping[str, JsonValue] | None,
+) -> UpstreamErrorDiagnostics | None:
+    if payload is None:
+        return None
+    event_type = payload.get("type")
+    if event_type == "error":
+        raw_error = payload.get("error")
+        return upstream_error_diagnostics(raw_error if is_json_mapping(raw_error) else {})
+    if event_type != "response.failed":
+        return None
+    raw_response = payload.get("response")
+    raw_error = raw_response.get("error") if is_json_mapping(raw_response) else None
+    return upstream_error_diagnostics(raw_error if is_json_mapping(raw_error) else {})
+
+
+def append_upstream_error_diagnostics(
+    public_message: str | None,
+    diagnostics: UpstreamErrorDiagnostics | None,
+) -> str | None:
+    if diagnostics is None:
+        return public_message
+    message = public_message or "Upstream request failed"
+    return f"{message} [{diagnostics.summary()}]"
 
 
 def sanitize_upstream_websocket_error_detail(
@@ -203,6 +382,23 @@ def sanitize_upstream_websocket_event_payload(
         sanitized_response["error"] = _generic_upstream_error_detail()
     sanitized_payload["response"] = sanitized_response
     return sanitized_payload
+
+
+def sanitized_upstream_error_from_event_payload(
+    payload: Mapping[str, JsonValue] | None,
+) -> dict[str, JsonValue] | None:
+    if payload is None:
+        return None
+    sanitized_payload = sanitize_upstream_websocket_event_payload(payload)
+    event_type = sanitized_payload.get("type")
+    if event_type == "error":
+        error = sanitized_payload.get("error")
+        return error if is_json_dict(error) else None
+    if event_type != "response.failed":
+        return None
+    response = sanitized_payload.get("response")
+    error = response.get("error") if is_json_dict(response) else None
+    return error if is_json_dict(error) else None
 
 
 def sanitize_upstream_websocket_event_text(text: str) -> str:

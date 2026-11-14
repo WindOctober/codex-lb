@@ -20,13 +20,15 @@ from app.core.exceptions import AppError
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonValue
-from app.db.models import Account, DashboardSettings, StickySessionKind
+from app.db.models import Account, AccountStatus, DashboardSettings, StickySessionKind
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
+from app.modules.codex_sessions.routing_policy import account_satisfies_established_routing_class
 from app.modules.proxy._service.affinity import (
     _headers_with_turn_state,
     _owner_lookup_session_id_from_headers,
     _prompt_cache_key_from_request_model,
     _response_create_client_metadata,
+    _response_create_payload_client_metadata,
     _sticky_key_from_turn_state_header,
     _upstream_turn_state_from_socket,
 )
@@ -45,6 +47,7 @@ from app.modules.proxy._service.service_tier import (
     _http_bridge_text_with_account_service_tier,
     _normalize_service_tier_value,
 )
+from app.modules.proxy._service.session_routing import _CodexSessionRoute
 from app.modules.proxy._service.support import (
     _REQUEST_TRANSPORT_WEBSOCKET,
     _AffinityPolicy,
@@ -58,7 +61,10 @@ from app.modules.proxy._service.support import (
     _WebSocketRequestState,
     _WebSocketUpstreamControl,
 )
-from app.modules.proxy._service.upstream_account import _account_supports_required_upstream_wire_api
+from app.modules.proxy._service.upstream_account import (
+    _account_supports_required_upstream_wire_api,
+    _api_key_allows_account,
+)
 from app.modules.proxy._service.websocket.events import (
     _app_error_to_websocket_event,
     _is_websocket_response_create,
@@ -162,8 +168,47 @@ def _schedule_direct_websocket_close(
     )
 
 
+def _websocket_affinity_can_reuse_account(
+    existing: _AffinityPolicy,
+    incoming: _AffinityPolicy,
+    account: Account,
+) -> bool:
+    if incoming.session_policy_id is None:
+        return True
+    if existing.session_policy_id != incoming.session_policy_id or existing.tenant_id != incoming.tenant_id:
+        return False
+    if incoming.session_routing_class in {"kyc", "non_kyc"}:
+        return account_satisfies_established_routing_class(
+            incoming.session_routing_class,
+            account_kyc_enabled=account.kyc_enabled,
+        )
+    if incoming.turn_risk_verdict in {"risky", "indeterminate"}:
+        return account.kyc_enabled
+    return True
+
+
 class _WebSocketOrchestrationService(Protocol):
     _proxy_cleanup_tasks: set[asyncio.Task[None]]
+
+    async def _resolve_codex_session_route(
+        self,
+        payload: ResponsesRequest,
+        headers: Mapping[str, str],
+        *,
+        codex_session_affinity: bool,
+        api_key: ApiKeyData | None,
+        request_deadline_at: float,
+        classify_new_user_turn: bool,
+        client_metadata: Mapping[str, JsonValue] | None = None,
+        websocket_turn_identity: bool = False,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _begin_codex_session_inference(
+        self,
+        route: _CodexSessionRoute | None,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _load_current_codex_session_account(self, account_id: str) -> Account: ...
 
     @staticmethod
     def _proxy_runtime_settings() -> Settings: ...
@@ -234,6 +279,7 @@ class _WebSocketOrchestrationService(Protocol):
         api_key: ApiKeyData | None,
         session_id: str | None = None,
         surface: str,
+        strict_session_scope: bool = False,
     ) -> str | None: ...
 
     async def _write_websocket_connect_failure(
@@ -365,6 +411,7 @@ class _WebSocketOrchestrationMixin:
         upstream_reader: asyncio.Task[None] | None = None
         upstream_control: _WebSocketUpstreamControl | None = None
         account: Account | None = None
+        upstream_affinity = _AffinityPolicy()
         upstream_turn_state: str | None = _sticky_key_from_turn_state_header(headers)
         downstream_activity = _DownstreamWebSocketActivity()
         replay_request_state: _WebSocketRequestState | None = None
@@ -415,7 +462,7 @@ class _WebSocketOrchestrationMixin:
                     if text_data is None:
                         self._schedule_websocket_terminal_cleanup(
                             account_id=account.id if account else None,
-                            api_key=request_state.api_key or api_key,
+                            api_key=request_state.api_key,
                             request_state=request_state,
                             error_code="stream_incomplete",
                             error_message="Upstream websocket closed before response.completed",
@@ -435,7 +482,7 @@ class _WebSocketOrchestrationMixin:
                     if payload is None:
                         self._schedule_websocket_terminal_cleanup(
                             account_id=account.id if account else None,
-                            api_key=request_state.api_key or api_key,
+                            api_key=request_state.api_key,
                             request_state=request_state,
                             error_code="upstream_error",
                             error_message="Invalid replay request payload",
@@ -611,9 +658,13 @@ class _WebSocketOrchestrationMixin:
                             request_state.preferred_account_id = await _await_operation_before_hard_timeout(
                                 self._resolve_websocket_previous_response_owner(
                                     previous_response_id=request_state.previous_response_id,
-                                    api_key=request_state.api_key or api_key,
+                                    api_key=request_state.api_key,
                                     session_id=request_state.session_id,
                                     surface="websocket",
+                                    strict_session_scope=(
+                                        request_state.affinity_policy.session_policy_id is not None
+                                        and request_state.affinity_policy.session_routing_class != "unestablished"
+                                    ),
                                 ),
                                 timeout_seconds=owner_lookup_remaining,
                                 tasks=self._proxy_cleanup_tasks,
@@ -631,7 +682,7 @@ class _WebSocketOrchestrationMixin:
                         error_type = error.type if error and error.type else "server_error"
                         self._schedule_websocket_terminal_cleanup(
                             account_id=None,
-                            api_key=api_key,
+                            api_key=request_state.api_key,
                             request_state=request_state,
                             error_code=error_code or "upstream_error",
                             error_message=error_message,
@@ -653,7 +704,7 @@ class _WebSocketOrchestrationMixin:
                         if not request_state_registered:
                             self._schedule_websocket_terminal_cleanup(
                                 account_id=account.id if account is not None else None,
-                                api_key=request_state.api_key or api_key,
+                                api_key=request_state.api_key,
                                 request_state=request_state,
                                 error_code="stream_incomplete",
                                 error_message="Previous response owner lookup was cancelled",
@@ -663,7 +714,7 @@ class _WebSocketOrchestrationMixin:
                         if not request_state_registered:
                             self._schedule_websocket_terminal_cleanup(
                                 account_id=account.id if account is not None else None,
-                                api_key=request_state.api_key or api_key,
+                                api_key=request_state.api_key,
                                 request_state=request_state,
                                 error_code="upstream_unavailable",
                                 error_message="Previous response owner lookup failed",
@@ -685,7 +736,7 @@ class _WebSocketOrchestrationMixin:
                     )
                     self._schedule_websocket_terminal_cleanup(
                         account_id=account.id,
-                        api_key=api_key,
+                        api_key=request_state.api_key,
                         request_state=request_state,
                         error_code="upstream_capability_unavailable",
                         error_message=capability_message,
@@ -731,6 +782,84 @@ class _WebSocketOrchestrationMixin:
                             )
                         except TimeoutError:
                             _raise_proxy_budget_exhausted()
+                        resident_policy_refresh_required = (
+                            request_affinity.session_policy_id is not None or request_state.api_key is not None
+                        )
+                        if upstream is not None and account is not None and resident_policy_refresh_required:
+                            account = await self._load_current_codex_session_account(account.id)
+                        if (
+                            upstream is not None
+                            and account is not None
+                            and (
+                                (resident_policy_refresh_required and account.status != AccountStatus.ACTIVE)
+                                or not _api_key_allows_account(request_state.api_key, account)
+                                or (
+                                    request_affinity.session_policy_id is not None
+                                    and not _websocket_affinity_can_reuse_account(
+                                        upstream_affinity,
+                                        request_affinity,
+                                        account,
+                                    )
+                                )
+                            )
+                        ):
+                            if upstream_control is not None:
+                                upstream_control.reconnect_requested = True
+                            retire_downstream = False
+                            if upstream_reader is not None:
+                                reader_stopped = await _await_cancelled_task(
+                                    upstream_reader,
+                                    label="policy-incompatible direct WebSocket reader",
+                                )
+                                if not reader_stopped:
+                                    _schedule_late_direct_websocket_reader_cleanup(
+                                        cleanup_tasks=self._proxy_cleanup_tasks,
+                                        reader=upstream_reader,
+                                        upstream=upstream,
+                                        reason="session-policy-change",
+                                    )
+                                    upstream = None
+                                    retire_downstream = True
+                                upstream_reader = None
+                            if upstream is not None:
+                                _schedule_direct_websocket_close(
+                                    cleanup_tasks=self._proxy_cleanup_tasks,
+                                    upstream=upstream,
+                                    reason="session-policy-change",
+                                )
+                            upstream = None
+                            account = None
+                            upstream_control = None
+                            upstream_turn_state = None
+                            upstream_affinity = _AffinityPolicy()
+                            if retire_downstream:
+                                self._schedule_websocket_terminal_cleanup(
+                                    account_id=None,
+                                    api_key=request_state.api_key,
+                                    request_state=request_state,
+                                    error_code="upstream_retirement_pending",
+                                    error_message=(
+                                        "The previous upstream connection could not be retired safely; "
+                                        "open a new WebSocket connection."
+                                    ),
+                                )
+                                await self._emit_websocket_terminal_error(
+                                    websocket,
+                                    client_send_lock=client_send_lock,
+                                    request_state=request_state,
+                                    error_code="upstream_retirement_pending",
+                                    error_message=(
+                                        "The previous upstream connection could not be retired safely; "
+                                        "open a new WebSocket connection."
+                                    ),
+                                    error_type="server_error",
+                                    downstream_activity=downstream_activity,
+                                )
+                                _release_websocket_response_create_gate(
+                                    request_state,
+                                    response_create_gate,
+                                )
+                                return
                         async with pending_lock:
                             request_state.websocket_send_completed_at = None
                             request_state.websocket_send_started_at = time.monotonic()
@@ -747,7 +876,7 @@ class _WebSocketOrchestrationMixin:
                         error_type = error.type if error and error.type else "server_error"
                         self._schedule_websocket_terminal_cleanup(
                             account_id=account.id if account else None,
-                            api_key=api_key,
+                            api_key=request_state.api_key,
                             request_state=request_state,
                             error_code=error_code or "upstream_error",
                             error_message=error_message,
@@ -828,7 +957,7 @@ class _WebSocketOrchestrationMixin:
                         routing_strategy=routing_strategy,
                         model=request_state.model,
                         request_state=request_state,
-                        api_key=api_key,
+                        api_key=request_state.api_key,
                         client_send_lock=client_send_lock,
                         websocket=websocket,
                     )
@@ -840,6 +969,7 @@ class _WebSocketOrchestrationMixin:
                             _release_websocket_response_create_gate(request_state, response_create_gate)
                         continue
                     upstream_turn_state = _upstream_turn_state_from_socket(upstream) or upstream_turn_state
+                    upstream_affinity = request_affinity
                     upstream_control = _WebSocketUpstreamControl()
                     upstream_reader = asyncio.create_task(
                         self._relay_upstream_websocket_messages(
@@ -850,7 +980,7 @@ class _WebSocketOrchestrationMixin:
                             pending_requests=pending_requests,
                             pending_lock=pending_lock,
                             client_send_lock=client_send_lock,
-                            api_key=api_key,
+                            api_key=request_state.api_key,
                             upstream_control=upstream_control,
                             response_create_gate=response_create_gate,
                             proxy_request_budget_seconds=runtime_settings.proxy_request_budget_seconds,
@@ -869,7 +999,7 @@ class _WebSocketOrchestrationMixin:
                             text_data, forwarded_service_tier = _http_bridge_text_with_account_service_tier(
                                 text_data,
                                 account,
-                                api_key=request_state.api_key or api_key,
+                                api_key=request_state.api_key,
                             )
                             if forwarded_service_tier is not None:
                                 request_state.service_tier = forwarded_service_tier
@@ -923,8 +1053,7 @@ class _WebSocketOrchestrationMixin:
                             reader_cleanup_owns_late_result = upstream_control.detached_receive_pending
                         upstream_reader = None
                     if upstream_control is not None and (
-                        reader_cleanup_owns_late_result
-                        or upstream_control.detached_receive_pending
+                        reader_cleanup_owns_late_result or upstream_control.detached_receive_pending
                     ):
                         transferred_requests = await self._transfer_pending_websocket_request_accounting(
                             pending_requests,
@@ -940,7 +1069,7 @@ class _WebSocketOrchestrationMixin:
                         pending_lock=requests_to_fail_lock,
                         error_code="stream_incomplete",
                         error_message="Upstream websocket closed before response.completed",
-                        api_key=api_key,
+                        api_key=request_state.api_key if request_state is not None else api_key,
                         websocket=websocket,
                         client_send_lock=client_send_lock,
                         response_create_gate=response_create_gate,
@@ -985,8 +1114,7 @@ class _WebSocketOrchestrationMixin:
                     upstream = None
                     reader_cleanup_owns_late_result = upstream_control.detached_receive_pending
             if upstream_control is not None and (
-                reader_cleanup_owns_late_result
-                or upstream_control.detached_receive_pending
+                reader_cleanup_owns_late_result or upstream_control.detached_receive_pending
             ):
                 transferred_requests = await self._transfer_pending_websocket_request_accounting(
                     pending_requests,
@@ -1039,9 +1167,20 @@ class _WebSocketOrchestrationMixin:
         except TimeoutError:
             _raise_proxy_budget_exhausted()
         client_metadata = _response_create_client_metadata(payload, headers=headers)
+        turn_client_metadata = _response_create_payload_client_metadata(payload)
         responses_payload = normalize_responses_request_payload(payload, openai_compat=openai_cache_affinity)
         apply_api_key_enforcement(responses_payload, refreshed_api_key)
         validate_model_access(refreshed_api_key, responses_payload.model)
+        session_route = await self._resolve_codex_session_route(
+            responses_payload,
+            headers,
+            codex_session_affinity=codex_session_affinity,
+            api_key=refreshed_api_key,
+            request_deadline_at=request_deadline_at,
+            classify_new_user_turn=payload.get("generate") is not False,
+            client_metadata=turn_client_metadata,
+            websocket_turn_identity=True,
+        )
         try:
             reservation = await _await_operation_before_hard_timeout(
                 self._reserve_websocket_api_key_usage(
@@ -1085,7 +1224,15 @@ class _WebSocketOrchestrationMixin:
             openai_cache_affinity_max_age_seconds=openai_cache_affinity_max_age_seconds,
             sticky_threads_enabled=sticky_threads_enabled,
             settings=self._proxy_runtime_settings(),
-            api_key=api_key,
+            api_key=refreshed_api_key,
+            session_identity=session_route.identity if session_route is not None else None,
+            session_policy_id=session_route.session_policy_id if session_route is not None else None,
+            turn_risk_verdict=(
+                session_route.turn_risk_verdict.value
+                if session_route is not None and session_route.turn_risk_verdict is not None
+                else None
+            ),
+            session_routing_class=(session_route.routing_class.value if session_route is not None else None),
         )
         sticky_key_source = "none"
         if affinity_policy.kind == StickySessionKind.CODEX_SESSION:
@@ -1104,8 +1251,22 @@ class _WebSocketOrchestrationMixin:
             prompt_cache_key_set=_prompt_cache_key_from_request_model(responses_payload) is not None,
         )
         request_state.affinity_policy = affinity_policy
+        if affinity_policy.session_policy_id is not None:
+            request_state.session_id = affinity_policy.session_policy_id
         request_state.started_at = request_started_at
         _set_request_budget(request_state, request_budget_seconds)
+        try:
+            session_route = await self._begin_codex_session_inference(session_route)
+        except BaseException:
+            self._schedule_websocket_reservation_release(
+                reservation,
+                reason="websocket-activity-publish-failed",
+            )
+            raise
+        if session_route is not None and session_route.thread_activity_generation > 0:
+            request_state.codex_thread_activity_id = session_route.thread_activity_id
+            request_state.codex_turn_identity_key = session_route.identity.turn_alias_key
+            request_state.codex_activity_generation = session_route.thread_activity_generation
 
         return _PreparedWebSocketRequest(
             text_data=text_data,

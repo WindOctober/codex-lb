@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol, cast
@@ -49,6 +50,18 @@ _WEBSOCKET_HOP_BY_HOP_HEADERS = {
     "upgrade",
 }
 _RESPONSES_WEBSOCKET_BETA_HEADER = "responses_websockets=2026-02-06"
+logger = logging.getLogger(__name__)
+
+
+def _websocket_close_category(exc: ConnectionClosedError | ConnectionClosedOK) -> str:
+    if (
+        exc.sent is not None
+        and exc.sent.code == 1011
+        and "keepalive ping timeout" in exc.sent.reason.lower()
+        and (exc.rcvd is None or exc.rcvd_then_sent is False)
+    ):
+        return "local_keepalive_timeout"
+    return "peer_close" if exc.rcvd is not None else "connection_lost"
 
 
 @dataclass(slots=True)
@@ -87,8 +100,10 @@ class WebsocketsResponsesWebSocket:
         try:
             message = await self._connection.recv()
         except ConnectionClosedOK as exc:
+            self._log_close(exc)
             return UpstreamWebSocketMessage(kind="close", close_code=_close_code_from_exception(exc))
         except ConnectionClosedError as exc:
+            self._log_close(exc)
             return UpstreamWebSocketMessage(
                 kind="error",
                 close_code=_close_code_from_exception(exc),
@@ -104,6 +119,16 @@ class WebsocketsResponsesWebSocket:
         if isinstance(message, bytes):
             return UpstreamWebSocketMessage(kind="binary", data=message)
         return UpstreamWebSocketMessage(kind="error", error=f"Unexpected websocket message type: {type(message)!r}")
+
+    @staticmethod
+    def _log_close(exc: ConnectionClosedError | ConnectionClosedOK) -> None:
+        logger.warning(
+            "upstream_websocket_closed category=%s received_code=%s sent_code=%s peer_initiated=%s",
+            _websocket_close_category(exc),
+            exc.rcvd.code if exc.rcvd is not None else None,
+            exc.sent.code if exc.sent is not None else None,
+            exc.rcvd_then_sent,
+        )
 
     async def close(self) -> None:
         await self._connection.close()
@@ -362,6 +387,9 @@ async def connect_responses_websocket(
             user_agent_header=user_agent,
             proxy=egress.proxy_url,
             open_timeout=settings.upstream_connect_timeout_seconds,
+            # Connection liveness is independent of long, silent generation.
+            ping_interval=20.0,
+            ping_timeout=settings.proxy_downstream_websocket_idle_timeout_seconds,
             max_size=settings.max_sse_event_bytes,
         )
     except asyncio.TimeoutError as exc:

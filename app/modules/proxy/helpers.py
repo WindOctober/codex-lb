@@ -11,6 +11,7 @@ from app.core.openai.models import OpenAIError
 from app.core.plan_types import normalize_rate_limit_plan_type
 from app.core.types import JsonValue
 from app.core.usage.types import UsageWindowRow, UsageWindowSummary
+from app.core.utils.json_guards import coerce_json_number
 from app.db.models import Account, AccountStatus, UsageHistory
 from app.modules.proxy.types import (
     CreditStatusDetailsData,
@@ -22,6 +23,7 @@ PLAN_TYPE_PRIORITY = (
     "enterprise",
     "business",
     "team",
+    "promax",
     "pro",
     "plus",
     "education",
@@ -287,24 +289,13 @@ def _parse_openai_error(payload: OpenAIErrorEnvelope) -> OpenAIError | None:
             code=_coerce_str(error.get("code")),
             param=_coerce_str(error.get("param")),
             plan_type=_coerce_str(error.get("plan_type")),
-            resets_at=_coerce_number(error.get("resets_at")),
-            resets_in_seconds=_coerce_number(error.get("resets_in_seconds")),
+            resets_at=coerce_json_number(error.get("resets_at")),
+            resets_in_seconds=coerce_json_number(error.get("resets_in_seconds")),
         )
 
 
 def _coerce_str(value: JsonValue) -> str | None:
     return value if isinstance(value, str) else None
-
-
-def _coerce_number(value: JsonValue) -> int | float | None:
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str):
-        try:
-            return float(value.strip())
-        except ValueError:
-            return None
-    return None
 
 
 def _apply_error_metadata(target: OpenAIErrorDetail, error: OpenAIError | None) -> None:

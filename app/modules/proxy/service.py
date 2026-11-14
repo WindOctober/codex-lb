@@ -111,8 +111,10 @@ from app.db.models import (
     ACCOUNT_PROVIDER_API_KEY as ACCOUNT_PROVIDER_API_KEY,
 )
 from app.db.models import (
+    LEGACY_STICKY_TENANT_ID,
     Account,
     AccountStatus,
+    CodexSessionRoutingClass,
     DashboardSettings,
     StickySessionKind,
 )
@@ -135,9 +137,6 @@ from app.modules.proxy._service.affinity import (
 )
 from app.modules.proxy._service.affinity import (
     _owner_lookup_session_id_from_headers as _owner_lookup_session_id_from_headers,
-)
-from app.modules.proxy._service.affinity import (
-    _preferred_http_bridge_reconnect_turn_state as _preferred_http_bridge_reconnect_turn_state,
 )
 from app.modules.proxy._service.affinity import (
     _response_create_client_metadata as _response_create_client_metadata,
@@ -317,9 +316,6 @@ from app.modules.proxy._service.observability import (
     _maybe_log_proxy_service_tier_trace as _maybe_log_proxy_service_tier_trace_impl,
 )
 from app.modules.proxy._service.observability import (
-    _monotonic_age_ms as _monotonic_age_ms,
-)
-from app.modules.proxy._service.observability import (
     _record_continuity_fail_closed as _record_continuity_fail_closed_impl,
 )
 from app.modules.proxy._service.observability import (
@@ -339,20 +335,15 @@ from app.modules.proxy._service.response_create import (
 from app.modules.proxy._service.response_create_runtime import _ResponseCreateRuntimeMixin
 from app.modules.proxy._service.search import _SearchRuntimeMixin
 from app.modules.proxy._service.service_tier import (
-    _effective_service_tier as _effective_service_tier,
-)
-from app.modules.proxy._service.service_tier import (
     _http_bridge_text_with_account_service_tier as _http_bridge_text_with_account_service_tier,
 )
 from app.modules.proxy._service.service_tier import (
     _payload_with_account_service_tier as _payload_with_account_service_tier,
 )
 from app.modules.proxy._service.service_tier import (
-    _service_tier_from_compact_payload as _service_tier_from_compact_payload,
-)
-from app.modules.proxy._service.service_tier import (
     _service_tier_from_response as _service_tier_from_response,
 )
+from app.modules.proxy._service.session_routing import _CodexSessionRoutingMixin
 from app.modules.proxy._service.streaming import _StreamingMixin
 from app.modules.proxy._service.support import (
     _ACCOUNT_SELECTION_RECOVERABLE_WAIT_CODE,
@@ -362,6 +353,8 @@ from app.modules.proxy._service.support import (
     _await_cancelled_task,
     _await_operation_before_hard_timeout,
     _call_with_supported_optional_kwargs,
+    _DirectStreamLease,
+    _DirectStreamSupersessionKey,
     _header_value_case_insensitive,
     _headers_with_authorization,
     _HTTPBridgeOwnerForward,
@@ -387,6 +380,7 @@ from app.modules.proxy._service.support import (
     _should_retry_http_bridge_on_different_account as _should_retry_http_bridge_on_different_account,
 )
 from app.modules.proxy._service.transcription import _TranscriptionRuntimeMixin
+from app.modules.proxy._service.transport_policy import _http_upstream_transport_override
 from app.modules.proxy._service.upstream_account import (
     _websocket_disabled_for_account as _websocket_disabled_for_account,
 )
@@ -394,9 +388,6 @@ from app.modules.proxy._service.upstream_websocket import _UpstreamWebSocketRunt
 from app.modules.proxy._service.websocket.connection import _WebSocketConnectionMixin
 from app.modules.proxy._service.websocket.events import (
     _maybe_rewrite_websocket_previous_response_not_found_event as _maybe_rewrite_previous_response_impl,
-)
-from app.modules.proxy._service.websocket.events import (
-    _message_mentions_previous_response_id as _message_mentions_previous_response_id,
 )
 from app.modules.proxy._service.websocket.events import (
     _rewrite_previous_response_stream_error as _rewrite_previous_response_stream_error_impl,
@@ -430,7 +421,12 @@ from app.modules.proxy.http_bridge_forwarding import (
     OwnerForwardRelayFailure,
     is_owner_forward_accepted_event,
 )
-from app.modules.proxy.load_balancer import AccountSelection, LoadBalancer
+from app.modules.proxy.load_balancer import (
+    CODEX_SESSION_ACCOUNT_CLASS_CONFLICT,
+    AccountSelection,
+    KycRequirement,
+    LoadBalancer,
+)
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
 from app.modules.proxy.ring_membership import (
     RingMembershipService,
@@ -657,6 +653,7 @@ def _http_bridge_session_reusable_for_request(
     previous_response_id: str | None,
     request_model: str | None,
     required_upstream_wire_api: str | None = None,
+    incoming_affinity: _AffinityPolicy | None = None,
 ) -> bool:
     return _policy_http_bridge_session_reusable_for_request(
         session=session,
@@ -665,6 +662,7 @@ def _http_bridge_session_reusable_for_request(
         previous_response_id=previous_response_id,
         request_model=request_model,
         required_upstream_wire_api=required_upstream_wire_api,
+        incoming_affinity=incoming_affinity,
         model_registry=get_model_registry(),
     )
 
@@ -672,6 +670,7 @@ def _http_bridge_session_reusable_for_request(
 class ProxyService(
     _ApiKeyUsageRuntimeMixin,
     _AccountFreshnessMixin,
+    _CodexSessionRoutingMixin,
     _CompactRuntimeMixin,
     _SearchRuntimeMixin,
     _ResponseCreateRuntimeMixin,
@@ -702,6 +701,8 @@ class ProxyService(
         self._ring_membership = RingMembershipService(SessionLocal)
         self._durable_bridge = DurableBridgeSessionCoordinator(SessionLocal)
         self._proxy_cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._direct_stream_leases: dict[_DirectStreamSupersessionKey, _DirectStreamLease] = {}
+        self._direct_stream_lease_lock = anyio.Lock()
         self._http_bridge_owner_client = HTTPBridgeOwnerClient(self._proxy_cleanup_tasks)
         self._http_bridge_sessions: dict[_HTTPBridgeSessionKey, _HTTPBridgeSession] = {}
         self._http_bridge_inflight_sessions: dict[_HTTPBridgeSessionKey, asyncio.Future[_HTTPBridgeSession]] = {}
@@ -1076,6 +1077,7 @@ class ProxyService(
         previous_response_id: str | None,
         request_model: str | None,
         required_upstream_wire_api: str | None = None,
+        incoming_affinity: _AffinityPolicy | None = None,
     ) -> bool:
         return _http_bridge_session_reusable_for_request(
             session=session,
@@ -1084,6 +1086,7 @@ class ProxyService(
             previous_response_id=previous_response_id,
             request_model=request_model,
             required_upstream_wire_api=required_upstream_wire_api,
+            incoming_affinity=incoming_affinity,
         )
 
     @staticmethod
@@ -1284,6 +1287,8 @@ class ProxyService(
                 cleanup_tasks=self._proxy_cleanup_tasks,
             )
             runtime_config = _http_bridge_runtime_config(dashboard_settings, runtime_settings)
+            if _http_upstream_transport_override(headers, dashboard_settings, runtime_settings) == "http":
+                runtime_config = dataclasses.replace(runtime_config, enabled=False)
             input_image_request = _responses_request_contains_input_image(payload)
             image_generation_request = _responses_request_uses_image_generation(payload)
             if runtime_config.enabled and (input_image_request or image_generation_request):
@@ -1741,6 +1746,8 @@ class ProxyService(
         api_key: ApiKeyData | None = None,
         sticky_key: str | None = None,
         sticky_kind: StickySessionKind | None = None,
+        sticky_tenant_id: str | None = LEGACY_STICKY_TENANT_ID,
+        legacy_sticky_key: str | None = None,
         reallocate_sticky: bool = False,
         sticky_max_age_seconds: int | None = None,
         prefer_earlier_reset_accounts: bool = False,
@@ -1751,13 +1758,59 @@ class ProxyService(
         preferred_account_id: str | None = None,
         held_http_bridge_session_account_id: str | None = None,
         required_upstream_wire_api: str | None = None,
+        kyc_requirement: KycRequirement = "any",
+        prefer_non_kyc: bool = False,
+        codex_session_policy_id: str | None = None,
+        codex_turn_risk_verdict: str | None = None,
     ) -> AccountSelection:
+        if sticky_tenant_id is None:
+            sticky_tenant_id = LEGACY_STICKY_TENANT_ID
         remaining_budget = max(0.0, deadline - time.monotonic())
         if remaining_budget <= 0:
             _raise_proxy_budget_exhausted()
-        try:
-            return await _await_operation_before_hard_timeout(
-                self._select_account_with_budget_inner(
+
+        async def select_and_establish() -> AccountSelection:
+            legacy_adoption_disabled = False
+            for selection_attempt in range(3):
+                effective_kyc_requirement = kyc_requirement
+                effective_prefer_non_kyc = prefer_non_kyc
+                routing_version: int | None = None
+                establishment_routing_class: CodexSessionRoutingClass | None = None
+                enforce_sticky_kyc_class = False
+                allow_account_class_reallocation = False
+                ordinary_non_kyc_routing = False
+                if codex_session_policy_id is not None:
+                    constraint = await self._codex_selection_constraint(
+                        session_policy_id=codex_session_policy_id,
+                        turn_risk_verdict=codex_turn_risk_verdict,
+                    )
+                    effective_kyc_requirement = constraint.kyc_requirement
+                    effective_prefer_non_kyc = constraint.prefer_non_kyc
+                    routing_version = constraint.routing_version
+                    establishment_routing_class = constraint.establishment_routing_class
+                    enforce_sticky_kyc_class = constraint.routing_class != CodexSessionRoutingClass.UNESTABLISHED
+                    allow_account_class_reallocation = constraint.allow_account_class_reallocation
+                    ordinary_non_kyc_routing = (
+                        constraint.establishment_routing_class == CodexSessionRoutingClass.NON_KYC
+                    )
+                    if allow_account_class_reallocation:
+                        legacy_adoption_disabled = True
+                legacy_account_id: str | None = None
+                if (
+                    not legacy_adoption_disabled
+                    and preferred_account_id is None
+                    and sticky_key is not None
+                    and sticky_kind is not None
+                    and (sticky_kind == StickySessionKind.PROMPT_CACHE or legacy_sticky_key is not None)
+                ):
+                    legacy_account_id = await self._load_balancer.lookup_legacy_sticky_account_candidate(
+                        sticky_key=sticky_key,
+                        sticky_kind=sticky_kind,
+                        sticky_tenant_id=sticky_tenant_id,
+                        legacy_sticky_key=legacy_sticky_key,
+                        sticky_max_age_seconds=sticky_max_age_seconds,
+                    )
+                selection = await self._select_account_with_budget_inner(
                     deadline,
                     request_id=request_id,
                     kind=kind,
@@ -1765,17 +1818,97 @@ class ProxyService(
                     api_key=api_key,
                     sticky_key=sticky_key,
                     sticky_kind=sticky_kind,
-                    reallocate_sticky=reallocate_sticky,
+                    sticky_tenant_id=sticky_tenant_id,
+                    reallocate_sticky=reallocate_sticky or allow_account_class_reallocation,
                     sticky_max_age_seconds=sticky_max_age_seconds,
                     prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
                     routing_strategy=routing_strategy,
                     model=model,
                     additional_limit_name=additional_limit_name,
                     exclude_account_ids=exclude_account_ids,
-                    preferred_account_id=preferred_account_id,
+                    preferred_account_id=preferred_account_id or legacy_account_id,
                     held_http_bridge_session_account_id=held_http_bridge_session_account_id,
                     required_upstream_wire_api=required_upstream_wire_api,
-                ),
+                    kyc_requirement=effective_kyc_requirement,
+                    prefer_non_kyc=effective_prefer_non_kyc,
+                    allow_sticky_mutation=(
+                        allow_account_class_reallocation
+                        or (codex_session_policy_id is None and legacy_account_id is None)
+                    ),
+                    enforce_sticky_kyc_class=enforce_sticky_kyc_class,
+                    ordinary_non_kyc_routing=ordinary_non_kyc_routing,
+                )
+                if selection.error_code == CODEX_SESSION_ACCOUNT_CLASS_CONFLICT:
+                    raise ProxyResponseError(
+                        409,
+                        openai_error(
+                            CODEX_SESSION_ACCOUNT_CLASS_CONFLICT,
+                            selection.error_message
+                            or "Codex session continuity conflicts with its established KYC routing class.",
+                            error_type="invalid_request_error",
+                        ),
+                    )
+                if selection.account is None:
+                    return selection
+                if legacy_account_id is not None and selection.account.id != legacy_account_id:
+                    legacy_adoption_disabled = True
+                    continue
+                if (
+                    codex_session_policy_id is not None
+                    and routing_version is not None
+                    and establishment_routing_class is not None
+                ):
+                    try:
+                        await self._establish_codex_session_selection(
+                            session_policy_id=codex_session_policy_id,
+                            routing_version=routing_version,
+                            routing_class=establishment_routing_class,
+                            account=selection.account,
+                        )
+                    except ProxyResponseError as exc:
+                        error = _parse_openai_error(exc.payload)
+                        code = _normalize_error_code(
+                            error.code if error else None,
+                            error.type if error else None,
+                        )
+                        if code != "codex_session_new_required" or selection_attempt >= 2:
+                            raise
+                        continue
+                if (
+                    legacy_account_id is not None
+                    and selection.account.id == legacy_account_id
+                    and sticky_key is not None
+                    and sticky_kind is not None
+                ):
+                    adopted = await self._load_balancer.adopt_validated_legacy_sticky_account(
+                        sticky_key=sticky_key,
+                        account_id=selection.account.id,
+                        sticky_kind=sticky_kind,
+                        sticky_tenant_id=sticky_tenant_id,
+                        legacy_sticky_key=legacy_sticky_key,
+                        sticky_max_age_seconds=sticky_max_age_seconds,
+                    )
+                    if not adopted:
+                        legacy_adoption_disabled = True
+                        continue
+                    return selection
+                if (
+                    sticky_key is not None
+                    and sticky_kind is not None
+                    and (codex_session_policy_id is not None or legacy_account_id is not None)
+                ):
+                    await self._load_balancer.persist_sticky_account(
+                        sticky_key=sticky_key,
+                        account_id=selection.account.id,
+                        sticky_kind=sticky_kind,
+                        sticky_tenant_id=sticky_tenant_id,
+                    )
+                return selection
+            raise RuntimeError("Codex session account selection retry was exhausted")
+
+        try:
+            return await _await_operation_before_hard_timeout(
+                select_and_establish(),
                 timeout_seconds=remaining_budget,
                 tasks=self._proxy_cleanup_tasks,
                 label=f"{kind} account selection request_id={request_id}",
@@ -1794,6 +1927,7 @@ class ProxyService(
         api_key: ApiKeyData | None = None,
         sticky_key: str | None = None,
         sticky_kind: StickySessionKind | None = None,
+        sticky_tenant_id: str = LEGACY_STICKY_TENANT_ID,
         reallocate_sticky: bool = False,
         sticky_max_age_seconds: int | None = None,
         prefer_earlier_reset_accounts: bool = False,
@@ -1804,6 +1938,11 @@ class ProxyService(
         preferred_account_id: str | None = None,
         held_http_bridge_session_account_id: str | None = None,
         required_upstream_wire_api: str | None = None,
+        kyc_requirement: KycRequirement = "any",
+        prefer_non_kyc: bool = False,
+        allow_sticky_mutation: bool = True,
+        enforce_sticky_kyc_class: bool = False,
+        ordinary_non_kyc_routing: bool = False,
     ) -> AccountSelection:
         remaining_budget = _remaining_budget_seconds(deadline)
         if remaining_budget <= 0:
@@ -1842,14 +1981,34 @@ class ProxyService(
             with anyio.fail_after(remaining_budget):
                 settings = await get_settings_cache().get()
                 ignore_five_hour_limit = bool(getattr(settings, "ignore_five_hour_limit", False))
+                starred_override_active = (
+                    bool(getattr(settings, "starred_account_override_enabled", False))
+                    and (ordinary_non_kyc_routing or prefer_non_kyc)
+                    and routing_strategy != "least_loaded"
+                )
+                effective_kyc_requirement = (
+                    "any" if starred_override_active and kyc_requirement == "forbidden" else kyc_requirement
+                )
+                effective_prefer_non_kyc = prefer_non_kyc and not starred_override_active
+                effective_allow_sticky_mutation = allow_sticky_mutation or starred_override_active
+                active_load_by_account = (
+                    self._account_model_load_ratios(
+                        model,
+                        include_http_bridge_pressure=kind == "http_bridge",
+                    )
+                    if routing_strategy == "least_loaded"
+                    else None
+                )
                 if (
                     preferred_account_id is not None
+                    and not starred_override_active
                     and preferred_account_id not in selection_excluded_account_ids
                     and (scoped_account_ids is None or preferred_account_id in scoped_account_ids)
                 ):
                     preferred_selection = await self._load_balancer.select_account(
                         sticky_key=sticky_key,
                         sticky_kind=sticky_kind,
+                        sticky_tenant_id=sticky_tenant_id,
                         reallocate_sticky=reallocate_sticky,
                         sticky_max_age_seconds=sticky_max_age_seconds,
                         prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
@@ -1862,6 +2021,13 @@ class ProxyService(
                         budget_threshold_pct=settings.sticky_reallocation_budget_threshold_pct,
                         ignore_five_hour_limit=ignore_five_hour_limit,
                         required_upstream_wire_api=required_upstream_wire_api,
+                        allow_recovery_probe=False,
+                        kyc_requirement=effective_kyc_requirement,
+                        prefer_non_kyc=effective_prefer_non_kyc,
+                        allow_sticky_mutation=effective_allow_sticky_mutation,
+                        enforce_sticky_kyc_class=enforce_sticky_kyc_class,
+                        rebind_to_starred_priority=starred_override_active,
+                        active_load_by_account=active_load_by_account,
                     )
                     if preferred_selection.account is not None:
                         logger.info(
@@ -1875,6 +2041,7 @@ class ProxyService(
                 selection = await self._load_balancer.select_account(
                     sticky_key=sticky_key,
                     sticky_kind=sticky_kind,
+                    sticky_tenant_id=sticky_tenant_id,
                     reallocate_sticky=reallocate_sticky,
                     sticky_max_age_seconds=sticky_max_age_seconds,
                     prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
@@ -1888,6 +2055,13 @@ class ProxyService(
                     budget_threshold_pct=settings.sticky_reallocation_budget_threshold_pct,
                     ignore_five_hour_limit=ignore_five_hour_limit,
                     required_upstream_wire_api=required_upstream_wire_api,
+                    allow_recovery_probe=request_stage == "first_turn" and kind != "websocket",
+                    kyc_requirement=effective_kyc_requirement,
+                    prefer_non_kyc=effective_prefer_non_kyc,
+                    allow_sticky_mutation=effective_allow_sticky_mutation,
+                    enforce_sticky_kyc_class=enforce_sticky_kyc_class,
+                    rebind_to_starred_priority=starred_override_active,
+                    active_load_by_account=active_load_by_account,
                 )
                 if selection.account is not None and selection.account.id in selection_excluded_account_ids:
                     return AccountSelection(
@@ -1899,6 +2073,7 @@ class ProxyService(
                     fallback_selection = await self._load_balancer.select_account(
                         sticky_key=sticky_key,
                         sticky_kind=sticky_kind,
+                        sticky_tenant_id=sticky_tenant_id,
                         reallocate_sticky=reallocate_sticky,
                         sticky_max_age_seconds=sticky_max_age_seconds,
                         prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
@@ -1912,6 +2087,13 @@ class ProxyService(
                         budget_threshold_pct=settings.sticky_reallocation_budget_threshold_pct,
                         ignore_five_hour_limit=ignore_five_hour_limit,
                         required_upstream_wire_api=required_upstream_wire_api,
+                        allow_recovery_probe=False,
+                        kyc_requirement=effective_kyc_requirement,
+                        prefer_non_kyc=effective_prefer_non_kyc,
+                        allow_sticky_mutation=effective_allow_sticky_mutation,
+                        enforce_sticky_kyc_class=enforce_sticky_kyc_class,
+                        rebind_to_starred_priority=starred_override_active,
+                        active_load_by_account=active_load_by_account,
                     )
                     if fallback_selection.account is None:
                         if fallback_selection.retry_after_seconds is not None and selection.retry_after_seconds is None:

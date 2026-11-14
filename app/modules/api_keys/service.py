@@ -22,7 +22,7 @@ from app.core.usage.pricing import (
     get_pricing_for_model,
 )
 from app.core.utils.time import to_utc_naive, utcnow
-from app.db.models import Account, ApiKey, ApiKeyLimit, LimitType, LimitWindow
+from app.db.models import Account, ApiKey, ApiKeyLimit, CodexRiskRoutingMode, LimitType, LimitWindow
 from app.modules.api_keys.repository import (
     _UNSET,
     ApiKeyTrendBucket,
@@ -75,6 +75,7 @@ class ApiKeysRepositoryProtocol(Protocol):
         enforced_reasoning_effort: str | None | _Unset = ...,
         enforced_service_tier: str | None | _Unset = ...,
         kyc_only: bool | _Unset = ...,
+        codex_risk_routing_mode: CodexRiskRoutingMode | _Unset = ...,
         account_assignment_scope_enabled: bool | _Unset = ...,
         expires_at: datetime | None | _Unset = ...,
         is_active: bool | _Unset = ...,
@@ -105,16 +106,6 @@ class ApiKeysRepositoryProtocol(Protocol):
     async def replace_allowed_groups(self, key_id: str, group_names: list[str], *, commit: bool = True) -> None: ...
     async def replace_preferred_groups(
         self, key_id: str, preferences: list[GroupPreferenceData], *, commit: bool = True
-    ) -> None: ...
-
-    async def increment_limit_usage(
-        self,
-        key_id: str,
-        *,
-        model: str,
-        input_tokens: int,
-        output_tokens: int,
-        cost_microdollars: int,
     ) -> None: ...
 
     async def reset_limit(self, limit_id: int, *, expected_reset_at: datetime, new_reset_at: datetime) -> bool: ...
@@ -236,6 +227,7 @@ class ApiKeyCreateData:
     enforced_reasoning_effort: str | None = None
     enforced_service_tier: str | None = None
     kyc_only: bool = False
+    codex_risk_routing_mode: CodexRiskRoutingMode = CodexRiskRoutingMode.CLASSIFY_ONCE
     allowed_groups: list[str] | None = None
     preferred_groups: list[GroupPreferenceData] = field(default_factory=list)
     expires_at: datetime | None = None
@@ -256,6 +248,8 @@ class ApiKeyUpdateData:
     enforced_service_tier_set: bool = False
     kyc_only: bool | None = None
     kyc_only_set: bool = False
+    codex_risk_routing_mode: CodexRiskRoutingMode | None = None
+    codex_risk_routing_mode_set: bool = False
     allowed_groups: list[str] | None = None
     allowed_groups_set: bool = False
     preferred_groups: list[GroupPreferenceData] | None = None
@@ -292,6 +286,7 @@ class ApiKeyData:
     preferred_groups: list[GroupPreferenceData] = field(default_factory=list)
     account_assignment_scope_enabled: bool = False
     assigned_account_ids: list[str] = field(default_factory=list)
+    codex_risk_routing_mode: CodexRiskRoutingMode = CodexRiskRoutingMode.CLASSIFY_ONCE
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +334,7 @@ class ApiKeysService:
         enforced_model = _normalize_model_slug(payload.enforced_model)
         enforced_reasoning_effort = _normalize_reasoning_effort(payload.enforced_reasoning_effort)
         enforced_service_tier = _normalize_service_tier(payload.enforced_service_tier)
+        codex_risk_routing_mode = _normalize_codex_risk_routing_mode(payload.codex_risk_routing_mode)
         allowed_groups = _normalize_group_names(payload.allowed_groups)
         preferred_groups = _normalize_group_preferences(payload.preferred_groups)
         _validate_model_enforcement(enforced_model=enforced_model, allowed_models=normalized_allowed_models)
@@ -353,6 +349,7 @@ class ApiKeysService:
             enforced_reasoning_effort=enforced_reasoning_effort,
             enforced_service_tier=enforced_service_tier,
             kyc_only=False,
+            codex_risk_routing_mode=codex_risk_routing_mode,
             expires_at=expires_at,
             is_active=True,
             created_at=now,
@@ -439,6 +436,12 @@ class ApiKeysService:
         else:
             enforced_service_tier = None
 
+        codex_risk_routing_mode_update: CodexRiskRoutingMode | _Unset = (
+            _normalize_codex_risk_routing_mode(payload.codex_risk_routing_mode)
+            if payload.codex_risk_routing_mode_set
+            else _UNSET
+        )
+
         if payload.allowed_models_set or payload.enforced_model_set:
             effective_allowed_models = (
                 allowed_models if payload.allowed_models_set else _deserialize_allowed_models(existing.allowed_models)
@@ -479,6 +482,7 @@ class ApiKeysService:
                 ),
                 enforced_service_tier=(enforced_service_tier if payload.enforced_service_tier_set else _UNSET),
                 kyc_only=False if payload.kyc_only_set else _UNSET,
+                codex_risk_routing_mode=codex_risk_routing_mode_update,
                 account_assignment_scope_enabled=account_assignment_scope_enabled,
                 expires_at=expires_at if payload.expires_at_set else _UNSET,
                 is_active=(payload.is_active if payload.is_active_set and payload.is_active is not None else _UNSET),
@@ -516,6 +520,7 @@ class ApiKeysService:
             or payload.enforced_reasoning_effort_set
             or payload.enforced_service_tier_set
             or payload.kyc_only_set
+            or payload.codex_risk_routing_mode_set
             or payload.expires_at_set
             or payload.is_active_set
         ):
@@ -866,33 +871,6 @@ class ApiKeysService:
                 await self._repository.rollback()
                 raise
 
-    async def record_usage(
-        self,
-        key_id: str,
-        *,
-        model: str,
-        input_tokens: int,
-        output_tokens: int,
-        cached_input_tokens: int = 0,
-        cache_write_tokens: int = 0,
-        service_tier: str | None = None,
-    ) -> None:
-        cost_microdollars = _calculate_cost_microdollars(
-            model,
-            input_tokens,
-            output_tokens,
-            cached_input_tokens,
-            service_tier,
-            cache_write_tokens=cache_write_tokens,
-        )
-        await self._repository.increment_limit_usage(
-            key_id,
-            model=model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost_microdollars=cost_microdollars,
-        )
-
     async def get_key_trends(self, key_id: str) -> ApiKeyTrendsData | None:
         row = await self._repository.get_by_id(key_id)
         if row is None:
@@ -1163,6 +1141,18 @@ def _normalize_service_tier_lenient(value: str | None) -> str | None:
     return None
 
 
+def _normalize_codex_risk_routing_mode(
+    value: CodexRiskRoutingMode | str | None,
+) -> CodexRiskRoutingMode:
+    if value is None:
+        raise ValueError("codex_risk_routing_mode cannot be null")
+    try:
+        return CodexRiskRoutingMode(value)
+    except ValueError as exc:
+        options = ", ".join(mode.value for mode in CodexRiskRoutingMode)
+        raise ValueError(f"Unsupported Codex risk-routing mode '{value}'. Expected one of: {options}") from exc
+
+
 def _validate_model_enforcement(*, enforced_model: str | None, allowed_models: list[str] | None) -> None:
     if enforced_model is None or not allowed_models:
         return
@@ -1308,6 +1298,7 @@ def _to_created_data(data: ApiKeyData, key: str) -> ApiKeyCreatedData:
         enforced_reasoning_effort=data.enforced_reasoning_effort,
         enforced_service_tier=data.enforced_service_tier,
         kyc_only=data.kyc_only,
+        codex_risk_routing_mode=data.codex_risk_routing_mode,
         allowed_groups=data.allowed_groups,
         preferred_groups=data.preferred_groups,
         expires_at=data.expires_at,
@@ -1336,6 +1327,7 @@ def _to_api_key_data(row: ApiKey, *, usage_summary: ApiKeyUsageSummaryData | Non
         enforced_reasoning_effort=_normalize_reasoning_effort_lenient(row.enforced_reasoning_effort),
         enforced_service_tier=_normalize_service_tier_lenient(row.enforced_service_tier),
         kyc_only=bool(getattr(row, "kyc_only", False)),
+        codex_risk_routing_mode=_normalize_codex_risk_routing_mode(row.codex_risk_routing_mode),
         key=_decrypt_stored_api_key(getattr(row, "key_encrypted", None)),
         allowed_groups=sorted({assignment.group_name for assignment in allowed_group_assignments}),
         preferred_groups=sorted(

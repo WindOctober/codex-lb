@@ -13,6 +13,7 @@ from app.modules.proxy._service.support import (
     _await_operation_before_hard_timeout,
     _call_with_supported_optional_kwargs,
 )
+from app.modules.proxy._service.upstream_account import _freeze_account_snapshot
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
 from app.modules.proxy.work_admission import WorkAdmissionController
 
@@ -52,7 +53,7 @@ class _AccountFreshnessMixin:
                 # Proxy request paths classify and persist refresh failures in
                 # tracked cleanup so account failover never waits on a status
                 # write inside AuthManager.
-                return cast(
+                refreshed = cast(
                     Account,
                     await _call_with_supported_optional_kwargs(
                         auth_manager.ensure_fresh,
@@ -61,6 +62,7 @@ class _AccountFreshnessMixin:
                         force=force,
                     ),
                 )
+                return _freeze_account_snapshot(refreshed)
         finally:
             pop_token_refresh_timeout_override(token)
 

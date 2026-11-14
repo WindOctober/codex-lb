@@ -74,10 +74,6 @@ class DurableBridgeRepository:
         row = result.scalar_one_or_none()
         return _to_snapshot(row)
 
-    async def get_session_by_id(self, session_id: str) -> DurableBridgeSessionSnapshot | None:
-        row = await self._session.get(HttpBridgeSessionRecord, session_id)
-        return _to_snapshot(row)
-
     async def resolve_alias(
         self,
         *,
@@ -216,6 +212,8 @@ class DurableBridgeRepository:
             previous_state = existing.state
             account_changed = existing.account_id != account_id
             owner_changed = existing.owner_instance_id != instance_id
+            expected_owner_instance_id = existing.owner_instance_id
+            expected_owner_epoch = existing.owner_epoch
             if not owner_changed:
                 # claim_session represents publication of a new live socket;
                 # steady-state lease refreshes use renew_session. Fence an old
@@ -227,48 +225,73 @@ class DurableBridgeRepository:
                     return _to_snapshot_required(existing)
                 next_epoch = existing.owner_epoch + 1
 
-            existing.owner_instance_id = instance_id
-            existing.owner_epoch = next_epoch
-            existing.lease_expires_at = lease_expires_at
-            existing.state = HttpBridgeSessionState.ACTIVE
+            values: dict[str, object] = {
+                "owner_instance_id": instance_id,
+                "owner_epoch": next_epoch,
+                "lease_expires_at": lease_expires_at,
+                "state": HttpBridgeSessionState.ACTIVE,
+                "account_id": account_id,
+                "model": model,
+                "service_tier": service_tier,
+                "last_seen_at": now,
+                "closed_at": None,
+            }
             if account_changed:
-                await self._clear_aliases_for_session(existing.id)
-            existing.account_id = account_id
-            existing.model = model
-            existing.service_tier = service_tier
-            if account_changed:
-                existing.latest_turn_state = latest_turn_state
-                existing.latest_response_id = latest_response_id
-                _set_latest_input_metadata(
-                    existing,
+                values["latest_turn_state"] = latest_turn_state
+                values["latest_response_id"] = latest_response_id
+                _set_latest_input_metadata_values(
+                    values,
                     latest_input_item_count,
                     latest_input_full_fingerprint,
                     clear_when_absent=True,
                 )
             elif owner_changed:
                 if latest_turn_state is not None or previous_state == HttpBridgeSessionState.CLOSED:
-                    existing.latest_turn_state = latest_turn_state
+                    values["latest_turn_state"] = latest_turn_state
                 if latest_response_id is not None or previous_state == HttpBridgeSessionState.CLOSED:
-                    existing.latest_response_id = latest_response_id
-                _set_latest_input_metadata(
-                    existing,
+                    values["latest_response_id"] = latest_response_id
+                _set_latest_input_metadata_values(
+                    values,
                     latest_input_item_count,
                     latest_input_full_fingerprint,
                     clear_when_absent=latest_response_id is not None or previous_state == HttpBridgeSessionState.CLOSED,
                 )
             else:
                 if latest_turn_state is not None:
-                    existing.latest_turn_state = latest_turn_state
+                    values["latest_turn_state"] = latest_turn_state
                 if latest_response_id is not None:
-                    existing.latest_response_id = latest_response_id
-                _set_latest_input_metadata(
-                    existing,
+                    values["latest_response_id"] = latest_response_id
+                _set_latest_input_metadata_values(
+                    values,
                     latest_input_item_count,
                     latest_input_full_fingerprint,
                     clear_when_absent=latest_response_id is not None,
                 )
-            existing.last_seen_at = now
-            existing.closed_at = None
+
+            # SQLite ignores SELECT ... FOR UPDATE. Claiming through an
+            # explicit owner/epoch CAS keeps a retiring same-instance socket
+            # from committing owner=NULL after its replacement was read, and
+            # also fences concurrent claimers on dialects without row locks.
+            claim_result = cast(
+                CursorResult[tuple[object, ...]],
+                await self._session.execute(
+                    update(HttpBridgeSessionRecord)
+                    .where(
+                        HttpBridgeSessionRecord.id == existing.id,
+                        HttpBridgeSessionRecord.owner_instance_id == expected_owner_instance_id,
+                        HttpBridgeSessionRecord.owner_epoch == expected_owner_epoch,
+                    )
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                ),
+            )
+            if claim_result.rowcount != 1:
+                await self._session.rollback()
+                if attempt == 0:
+                    continue
+                raise RuntimeError("Durable bridge ownership changed during claim")
+            if account_changed:
+                await self._clear_aliases_for_session(existing.id)
             await self._session.commit()
             await self._session.refresh(existing)
             return _to_snapshot_required(existing)
@@ -497,17 +520,17 @@ def _to_snapshot_required(row: HttpBridgeSessionRecord) -> DurableBridgeSessionS
     return snapshot
 
 
-def _set_latest_input_metadata(
-    row: HttpBridgeSessionRecord,
+def _set_latest_input_metadata_values(
+    values: dict[str, object],
     item_count: int | None,
     full_fingerprint: str | None,
     *,
     clear_when_absent: bool,
 ) -> None:
     if item_count is not None and full_fingerprint is not None:
-        row.latest_input_item_count = item_count
-        row.latest_input_full_fingerprint = full_fingerprint
+        values["latest_input_item_count"] = item_count
+        values["latest_input_full_fingerprint"] = full_fingerprint
         return
     if clear_when_absent:
-        row.latest_input_item_count = None
-        row.latest_input_full_fingerprint = None
+        values["latest_input_item_count"] = None
+        values["latest_input_full_fingerprint"] = None

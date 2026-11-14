@@ -1,8 +1,18 @@
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.openai.model_registry import ReasoningLevel, UpstreamModel, get_model_registry
+from app.core.utils.time import utcnow
+from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus
+from app.db.session import SessionLocal
+from app.modules.proxy import api as proxy_api
 
 pytestmark = pytest.mark.integration
 
@@ -53,6 +63,50 @@ def _make_upstream_model(
             "availability_nux": None,
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_models_response_projects_provider_models_before_repository_rollback(
+    async_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with SessionLocal() as session:
+        session.add(
+            Account(
+                id="provider-account",
+                email="provider@example.com",
+                plan_type="api_key_provider",
+                provider_kind=ACCOUNT_PROVIDER_API_KEY,
+                supported_models_json=json.dumps(["provider-only-model"]),
+                access_token_encrypted=b"encrypted-access",
+                refresh_token_encrypted=b"",
+                id_token_encrypted=b"",
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await session.commit()
+
+    rolled_back = False
+
+    @asynccontextmanager
+    async def background_session() -> AsyncIterator[AsyncSession]:
+        nonlocal rolled_back
+        async with SessionLocal() as session:
+            try:
+                yield session
+            finally:
+                if session.in_transaction():
+                    await session.rollback()
+                    rolled_back = True
+
+    await _populate_test_registry()
+    monkeypatch.setattr(proxy_api, "get_background_session", background_session)
+    response = await async_client.get("/v1/models")
+
+    assert response.status_code == 200
+    assert rolled_back is True
+    assert "provider-only-model" in {item["id"] for item in response.json()["data"]}
 
 
 async def _populate_test_registry() -> None:

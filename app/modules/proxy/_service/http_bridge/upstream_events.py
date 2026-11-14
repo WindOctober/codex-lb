@@ -12,6 +12,7 @@ from app.core.clients.proxy_websocket import UpstreamWebSocketMessage, sanitize_
 from app.core.config.settings import Settings
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import parse_sse_event
+from app.core.openai.upstream_error_sanitization import upstream_error_diagnostics_from_event_payload
 from app.core.types import JsonValue
 from app.core.utils.sse import parse_sse_data_json
 from app.db.models import Account
@@ -21,6 +22,7 @@ from app.modules.proxy._service.budget import _remaining_budget_seconds, _reques
 from app.modules.proxy._service.observability import (
     _log_http_bridge_event,
     _log_http_bridge_latency_breakdown,
+    _log_http_bridge_stream_failure,
     _record_http_bridge_upstream_event,
 )
 from app.modules.proxy._service.service_tier import _service_tier_from_event_payload
@@ -70,6 +72,14 @@ logger = logging.getLogger("app.modules.proxy.service")
 _HTTP_BRIDGE_RECONNECT_CLOSE_OBSERVATION_SECONDS = 1.0
 
 
+def _http_bridge_response_created_timeout_seconds(
+    session: _HTTPBridgeSession,
+    settings: Settings,
+) -> float | None:
+    del session
+    return settings.http_responses_session_bridge_response_created_timeout_seconds
+
+
 class _HTTPBridgeUpstreamEventsService(Protocol):
     _proxy_cleanup_tasks: set[asyncio.Task[None]]
 
@@ -84,6 +94,7 @@ class _HTTPBridgeUpstreamEventsService(Protocol):
         proxy_request_budget_seconds: float,
         stream_idle_timeout_seconds: float,
         response_created_timeout_seconds: float | None = None,
+        upstream_last_received_at: float | None = None,
     ) -> _WebSocketReceiveTimeout | None: ...
 
     async def _retry_http_bridge_precreated_request(
@@ -180,6 +191,13 @@ class _HTTPBridgeUpstreamEventsService(Protocol):
         response_create_gate: asyncio.Semaphore | None,
     ) -> None: ...
 
+    async def _persist_codex_cyber_policy_escalation(
+        self,
+        *,
+        session_policy_id: str | None,
+        error_code: str | None,
+    ) -> None: ...
+
     def _schedule_websocket_request_finalization(
         self,
         request_state: _WebSocketRequestState,
@@ -221,6 +239,16 @@ class _HTTPBridgeUpstreamEventsService(Protocol):
         text: str,
     ) -> None: ...
 
+    def _schedule_http_bridge_session_close(
+        self,
+        session: _HTTPBridgeSession,
+        *,
+        reason: str,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        skip_reader_task: bool = False,
+    ) -> asyncio.Future[None]: ...
+
 
 class _HTTPBridgeUpstreamEventsMixin:
     async def _relay_http_bridge_upstream_messages(
@@ -228,6 +256,10 @@ class _HTTPBridgeUpstreamEventsMixin:
         session: _HTTPBridgeSession,
     ) -> None:
         runtime_settings = self._http_bridge_runtime_settings()
+        response_created_timeout_seconds = _http_bridge_response_created_timeout_seconds(
+            session,
+            runtime_settings,
+        )
         receive_task: asyncio.Task[UpstreamWebSocketMessage] | None = None
         pending_changed_task: asyncio.Task[bool] | None = None
 
@@ -295,9 +327,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         runtime_settings.http_responses_session_bridge_request_budget_seconds
                     ),
                     stream_idle_timeout_seconds=runtime_settings.stream_idle_timeout_seconds,
-                    response_created_timeout_seconds=(
-                        runtime_settings.http_responses_session_bridge_response_created_timeout_seconds
-                    ),
+                    response_created_timeout_seconds=response_created_timeout_seconds,
+                    upstream_last_received_at=session.upstream_control.last_received_at,
                 )
                 timed_out = receive_timeout is not None and receive_timeout.timeout_seconds <= 0
                 message: UpstreamWebSocketMessage | None = None
@@ -330,6 +361,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     terminal_error_code = receive_timeout.error_code
                     terminal_error_message = receive_timeout.error_message
                     if receive_timeout.response_created_request_ids:
+                        assert response_created_timeout_seconds is not None
                         receive_stopped, receive_reconciled = await cancel_receive_task()
                         if receive_reconciled:
                             continue
@@ -344,9 +376,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             expired_requests = await self._fail_response_created_timeout_requests(
                                 session,
                                 request_ids=receive_timeout.response_created_request_ids,
-                                timeout_seconds=(
-                                    runtime_settings.http_responses_session_bridge_response_created_timeout_seconds
-                                ),
+                                timeout_seconds=response_created_timeout_seconds,
                                 error_code=receive_timeout.error_code,
                                 error_message=receive_timeout.error_message,
                             )
@@ -403,6 +433,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     async with session.lifecycle_lock:
                         session.closed = True
                         async with session.pending_lock:
+                            for request_state in session.pending_requests:
+                                _log_http_bridge_stream_failure(session, request_state, error_code=terminal_error_code)
                             session.queued_request_count = 0
                         await self._fail_pending_websocket_requests(
                             account_id_value=session.account.id,
@@ -425,6 +457,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         session,
                         getattr(message, "raw_text", None) or message.text,
                     )
+                    if session.closed:
+                        break
                     if session.upstream_control.retire_ambiguous_transport:
                         async with session.lifecycle_lock:
                             session.closed = True
@@ -496,6 +530,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 async with session.lifecycle_lock:
                     session.closed = True
                     async with session.pending_lock:
+                        for request_state in session.pending_requests:
+                            _log_http_bridge_stream_failure(session, request_state, error_code="stream_incomplete")
                         session.queued_request_count = 0
                     await self._fail_pending_websocket_requests(
                         account_id_value=session.account.id,
@@ -569,6 +605,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if retire_ambiguous_transport:
                         session.closed = True
                     for request_state in expired_requests:
+                        _log_http_bridge_stream_failure(session, request_state, error_code=error_code)
                         session.pending_requests.remove(request_state)
                         if request_state.response_id is not None:
                             session.discarded_response_ids.add(request_state.response_id)
@@ -580,11 +617,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                             )
                             request_state.api_key_reservation = None
                         elif request_state.http_bridge_send_started_at is not None:
-                            session.anonymous_discarded_request_accounting[
-                                request_state.request_id
-                            ] = _DiscardedRequestAccounting(
-                                request_state=request_state,
-                                api_key_reservation=request_state.api_key_reservation,
+                            session.anonymous_discarded_request_accounting[request_state.request_id] = (
+                                _DiscardedRequestAccounting(
+                                    request_state=request_state,
+                                    api_key_reservation=request_state.api_key_reservation,
+                                )
                             )
                             request_state.api_key_reservation = None
                     session.queued_request_count = max(
@@ -656,6 +693,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and now >= request_state.http_bridge_send_completed_at + timeout_seconds
                 )
                 for request_state in expired_requests:
+                    _log_http_bridge_stream_failure(session, request_state, error_code=error_code)
                     session.pending_requests.remove(request_state)
                 session.queued_request_count = max(0, session.queued_request_count - len(expired_requests))
                 session.pending_changed.set()
@@ -699,12 +737,14 @@ class _HTTPBridgeUpstreamEventsMixin:
         session: _HTTPBridgeSession,
         text: str,
     ) -> None:
+        session.upstream_control.last_received_at = time.monotonic()
         event_account = session.account
         event_block = f"data: {text}\n\n"
         public_event_block = f"data: {sanitize_upstream_websocket_event_text(text)}\n\n"
         payload = parse_sse_data_json(event_block)
         event = parse_sse_event(event_block)
         event_type = _event_type_from_payload(event, payload)
+        upstream_error_diagnostics = upstream_error_diagnostics_from_event_payload(payload)
         accounting_event = event
         accounting_event_type = event_type
         accounting_payload = payload
@@ -727,9 +767,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         terminal_reservation_preclaimed = False
         terminal_finalization_scheduled = False
         terminal_public_event_prepared = False
-        grouped_finalization_claims: list[
-            tuple[_WebSocketRequestState, ApiKeyUsageReservationData | None]
-        ] = []
+        grouped_finalization_claims: list[tuple[_WebSocketRequestState, ApiKeyUsageReservationData | None]] = []
 
         def public_terminal_metadata() -> tuple[
             OpenAIEvent | None,
@@ -868,9 +906,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 return False
             if terminal:
                 request_state.api_key_reservation = discarded_accounting.api_key_reservation
-                request_state.discarded_accounting_resolution_future = (
-                    discarded_accounting.resolution_future
-                )
+                request_state.discarded_accounting_resolution_future = discarded_accounting.resolution_future
             if bound_response_id is not None:
                 request_state.response_id = bound_response_id
             restored_discarded_request_state = request_state
@@ -913,9 +949,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     response_id,
                 )
                 anonymous_claim_precedes_pending = event_type == "response.created"
-                if (
-                    len(session.anonymous_discarded_request_accounting) == 1
-                    and (anonymous_claim_precedes_pending or matched_pending_request is None)
+                if len(session.anonymous_discarded_request_accounting) == 1 and (
+                    anonymous_claim_precedes_pending or matched_pending_request is None
                 ):
                     anonymous_request_id, discarded_accounting = next(
                         iter(session.anonymous_discarded_request_accounting.items())
@@ -942,9 +977,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             "error",
                         }:
                             session.discarded_response_ids.add(response_id)
-                            session.discarded_request_accounting[
-                                response_id
-                            ] = discarded_accounting
+                            session.discarded_request_accounting[response_id] = discarded_accounting
                     elif event_type in {
                         "response.completed",
                         "response.failed",
@@ -961,11 +994,12 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if restored_discarded_request_state is None:
                         session.upstream_control.retire_ambiguous_transport = True
                         return
-            anonymous_terminal = (
-                response_id is None
-                and event_type
-                in {"response.completed", "response.failed", "response.incomplete", "error"}
-            )
+            anonymous_terminal = response_id is None and event_type in {
+                "response.completed",
+                "response.failed",
+                "response.incomplete",
+                "error",
+            }
             discarded_accounting_count = len(session.discarded_request_accounting) + len(
                 session.anonymous_discarded_request_accounting
             )
@@ -973,18 +1007,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.pending_requests,
                 discarded_response_ids=session.discarded_response_ids,
                 discarded_request_accounting=session.discarded_request_accounting,
-                anonymous_discarded_request_accounting=(
-                    session.anonymous_discarded_request_accounting
-                ),
+                anonymous_discarded_request_accounting=(session.anonymous_discarded_request_accounting),
             )
             if (
                 restored_discarded_request_state is None
                 and anonymous_terminal
                 and anonymous_terminal_candidate_count == 1
                 and discarded_accounting_count == 1
-                and not session.discarded_response_ids.difference(
-                    session.discarded_request_accounting
-                )
+                and not session.discarded_response_ids.difference(session.discarded_request_accounting)
             ):
                 if session.discarded_request_accounting:
                     discarded_response_id, discarded_accounting = next(
@@ -1015,9 +1045,10 @@ class _HTTPBridgeUpstreamEventsMixin:
             ):
                 session.upstream_control.retire_ambiguous_transport = True
                 return
-            if restored_discarded_request_state is None and response_id is None and (
-                session.discarded_response_ids
-                or session.anonymous_discarded_request_accounting
+            if (
+                restored_discarded_request_state is None
+                and response_id is None
+                and (session.discarded_response_ids or session.anonymous_discarded_request_accounting)
             ):
                 session.upstream_control.retire_ambiguous_transport = True
                 return
@@ -1027,9 +1058,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             has_other_pending_requests = False
             grouped_previous_response_request_states: list[_WebSocketRequestState] = []
             if event_type == "response.created":
-                matched_request_state = (
-                    restored_discarded_request_state
-                    or _assign_websocket_response_id(session.pending_requests, response_id)
+                matched_request_state = restored_discarded_request_state or _assign_websocket_response_id(
+                    session.pending_requests, response_id
                 )
                 created_request_state = matched_request_state
                 release_create_gate = matched_request_state is not None
@@ -1164,9 +1194,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 or retryable_precreated_request_state.actual_service_tier
                 or retryable_precreated_request_state.service_tier
             )
-            retryable_precreated_requested_service_tier = (
-                retryable_precreated_request_state.requested_service_tier
-            )
+            retryable_precreated_requested_service_tier = retryable_precreated_request_state.requested_service_tier
             prior_usage_charge_count = len(retryable_precreated_request_state.usage_charges)
             self._capture_websocket_retry_usage(
                 retryable_precreated_request_state,
@@ -1179,9 +1207,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 requested_service_tier=retryable_precreated_requested_service_tier,
                 schedule_request_log=False,
             )
-            usage_charge_captured = (
-                len(retryable_precreated_request_state.usage_charges) > prior_usage_charge_count
-            )
+            usage_charge_captured = len(retryable_precreated_request_state.usage_charges) > prior_usage_charge_count
             try:
                 (
                     retried,
@@ -1228,12 +1254,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                 )
                 return
             if terminal_request_state is not None:
-                terminal_request_state, has_other_pending_requests = (
-                    await claim_and_schedule_retry_terminal(
-                        terminal_request_state,
-                        prior_usage_charge_count=prior_usage_charge_count,
-                        usage_charge_captured=usage_charge_captured,
-                    )
+                terminal_request_state, has_other_pending_requests = await claim_and_schedule_retry_terminal(
+                    terminal_request_state,
+                    prior_usage_charge_count=prior_usage_charge_count,
+                    usage_charge_captured=usage_charge_captured,
                 )
                 terminal_finalization_scheduled = terminal_request_state is not None
 
@@ -1303,12 +1327,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                 )
                 return
             if terminal_request_state is not None:
-                terminal_request_state, has_other_pending_requests = (
-                    await claim_and_schedule_retry_terminal(
-                        terminal_request_state,
-                        prior_usage_charge_count=prior_usage_charge_count,
-                        usage_charge_captured=usage_charge_captured,
-                    )
+                terminal_request_state, has_other_pending_requests = await claim_and_schedule_retry_terminal(
+                    terminal_request_state,
+                    prior_usage_charge_count=prior_usage_charge_count,
+                    usage_charge_captured=usage_charge_captured,
                 )
                 terminal_finalization_scheduled = terminal_request_state is not None
 
@@ -1346,15 +1368,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                     event=grouped_event,
                     event_type=grouped_event_type,
                     payload=grouped_payload,
-                    accounting_event=(
-                        accounting_event if grouped_request_state is grouped_usage_owner else None
-                    ),
+                    accounting_event=(accounting_event if grouped_request_state is grouped_usage_owner else None),
                     accounting_event_type=(
                         accounting_event_type if grouped_request_state is grouped_usage_owner else None
                     ),
-                    accounting_payload=(
-                        accounting_payload if grouped_request_state is grouped_usage_owner else None
-                    ),
+                    accounting_payload=(accounting_payload if grouped_request_state is grouped_usage_owner else None),
                     api_key=grouped_request_state.api_key,
                     api_key_reservation=grouped_api_key_reservation,
                     reservation_preclaimed=True,
@@ -1385,10 +1403,18 @@ class _HTTPBridgeUpstreamEventsMixin:
             session.upstream_control.reconnect_requested = True
             return
 
+        if status_request_state is not None:
+            await self._persist_codex_cyber_policy_escalation(
+                session_policy_id=status_request_state.affinity_policy.session_policy_id,
+                error_code=_normalize_error_code(
+                    _websocket_event_error_code(event_type, payload),
+                    _websocket_event_error_type(event_type, payload),
+                ),
+            )
+
         if (
             not terminal_public_event_prepared
-            and
-            status_request_state is not None
+            and status_request_state is not None
             and status_request_state.previous_response_id is not None
             and is_previous_response_not_found_event
             and (response_id is not None or has_other_pending_requests)
@@ -1507,15 +1533,50 @@ class _HTTPBridgeUpstreamEventsMixin:
                 elif event and event.response:
                     error = event.response.error
                     error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
+                public_event, _public_payload, public_event_type = public_terminal_metadata()
+                public_error_code = error_code
+                if public_event_type == "error":
+                    public_error = public_event.error if public_event else None
+                    public_error_code = _normalize_error_code(
+                        public_error.code if public_error else None,
+                        public_error.type if public_error else None,
+                    )
+                elif public_event_type == "response.failed" and public_event and public_event.response:
+                    public_error = public_event.response.error
+                    public_error_code = _normalize_error_code(
+                        public_error.code if public_error else None,
+                        public_error.type if public_error else None,
+                    )
                 _log_http_bridge_event(
                     "terminal_error",
                     session.key,
                     account_id=event_account.id,
                     model=session.request_model,
-                    detail=error_code,
+                    detail=public_error_code,
                     pending_count=await self._http_bridge_pending_count(session),
                     cache_key_family=session.key.affinity_kind,
                     model_class=_extract_model_class(session.request_model) if session.request_model else None,
+                    request_id=(
+                        status_request_state.request_log_id or status_request_state.request_id
+                        if status_request_state is not None
+                        else None
+                    ),
+                    session_id=status_request_state.session_id if status_request_state is not None else None,
+                    upstream_error_category=(
+                        upstream_error_diagnostics.category if upstream_error_diagnostics is not None else None
+                    ),
+                    upstream_error_code=(
+                        upstream_error_diagnostics.provider_code if upstream_error_diagnostics is not None else None
+                    ),
+                    upstream_error_type=(
+                        upstream_error_diagnostics.provider_type if upstream_error_diagnostics is not None else None
+                    ),
+                    upstream_error_fingerprint=(
+                        upstream_error_diagnostics.fingerprint if upstream_error_diagnostics is not None else None
+                    ),
+                    upstream_error_message_length=(
+                        upstream_error_diagnostics.message_length if upstream_error_diagnostics is not None else None
+                    ),
                 )
 
             if terminal_request_state.event_queue is not None:
@@ -1525,3 +1586,11 @@ class _HTTPBridgeUpstreamEventsMixin:
             deliver_terminal_request(),
             label="HTTP bridge terminal request delivery",
         )
+        if session.recovery_probe:
+            session.closed = True
+            session.pending_changed.set()
+            self._schedule_http_bridge_session_close(
+                session,
+                reason="recovery-probe-terminal",
+                skip_reader_task=True,
+            )

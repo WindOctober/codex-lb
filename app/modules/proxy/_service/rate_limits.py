@@ -6,7 +6,7 @@ from typing import Protocol
 
 from app.core import usage as usage_core
 from app.core.usage.types import UsageWindowRow
-from app.db.models import Account, AdditionalUsageHistory, UsageHistory
+from app.db.models import Account, UsageHistory
 from app.modules.proxy.helpers import (
     _credits_headers,
     _credits_snapshot,
@@ -146,7 +146,7 @@ class _RateLimitRuntimeMixin:
             return []
         latest = await repos.usage.latest_by_account(window=window)
         rows_by_account = {
-            entry.account_id: _usage_window_row_from_entry(entry)
+            entry.account_id: usage_core.usage_window_row(entry)
             for entry in latest.values()
             if entry.account_id in account_map
         }
@@ -158,7 +158,7 @@ class _RateLimitRuntimeMixin:
                 account_ids=list(account_map),
             )
             for entry in latest_additional.values():
-                rows_by_account[entry.account_id] = _usage_window_row_from_entry(entry)
+                rows_by_account[entry.account_id] = usage_core.usage_window_row(entry)
         return list(rows_by_account.values())
 
     async def _latest_usage_entries(
@@ -282,13 +282,3 @@ class _RateLimitRuntimeMixin:
                 )
             )
         return additional_limits
-
-
-def _usage_window_row_from_entry(entry: UsageHistory | AdditionalUsageHistory) -> UsageWindowRow:
-    return UsageWindowRow(
-        account_id=entry.account_id,
-        used_percent=entry.used_percent,
-        reset_at=entry.reset_at,
-        window_minutes=entry.window_minutes,
-        recorded_at=entry.recorded_at,
-    )

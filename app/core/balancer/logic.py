@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Iterable, Literal
 
 from app.core.balancer.types import FailureClass, UpstreamError
-from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY
+from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY, capacity_for_plan
 from app.core.utils.retry import backoff_seconds, parse_retry_after
 from app.db.models import AccountStatus
 
@@ -21,7 +21,7 @@ PERMANENT_FAILURE_CODES = {
 
 SECONDS_PER_DAY = 60 * 60 * 24
 UNKNOWN_RESET_BUCKET_DAYS = 10_000
-RoutingStrategy = Literal["usage_weighted", "capacity_weighted", "high_waterline", "primary_drain"]
+RoutingStrategy = Literal["usage_weighted", "capacity_weighted", "high_waterline", "primary_drain", "least_loaded"]
 DEFAULT_ROUTING_STRATEGY: RoutingStrategy = "high_waterline"
 UNKNOWN_PLAN_FALLBACK = "free"
 CAPACITY_PLAN_ALIASES = {
@@ -37,9 +37,9 @@ CAPACITY_PLAN_ALIASES = {
 HEALTH_TIER_HEALTHY = 0
 HEALTH_TIER_DRAINING = 1
 HEALTH_TIER_PROBING = 2
+STARRED_POOL_FALLBACK_PRESSURE = 0.8
 
 DRAIN_PRIMARY_THRESHOLD_PCT = 85.0
-DRAIN_SECONDARY_THRESHOLD_PCT = 90.0
 DRAIN_ERROR_WINDOW_SECONDS = 60.0
 DRAIN_ERROR_COUNT_THRESHOLD = 2
 PROBE_QUIET_SECONDS = 60.0
@@ -71,6 +71,8 @@ class AccountState:
     health_tier: int = 0
     primary_drain_score: float = 0.0
     primary_drain_priority_enabled: bool = False
+    kyc_enabled: bool = False
+    active_load_ratio: float = 0.0
 
 
 @dataclass
@@ -78,6 +80,8 @@ class SelectionResult:
     account: AccountState | None
     error_message: str | None
     retry_after_seconds: float | None = None
+    recovery_probe: bool = False
+    error_code: str | None = None
 
 
 def _usage_sort_key(state: AccountState) -> tuple[int, float, float, float, float, str]:
@@ -106,6 +110,9 @@ def _prefer_earlier_reset_candidates(available: list[AccountState], current: flo
 
 
 def _fallback_secondary_capacity_credits(plan_type: str | None) -> float:
+    known_capacity = capacity_for_plan(plan_type, "secondary")
+    if known_capacity is not None:
+        return known_capacity
     normalized = (plan_type or "").strip().lower()
     resolved_plan = CAPACITY_PLAN_ALIASES.get(normalized, normalized or UNKNOWN_PLAN_FALLBACK)
     return PLAN_CAPACITY_CREDITS_SECONDARY.get(
@@ -122,6 +129,8 @@ def select_account(
     routing_strategy: RoutingStrategy = DEFAULT_ROUTING_STRATEGY,
     allow_backoff_fallback: bool = True,
     deterministic_probe: bool = False,
+    claimed_probe_account_id: str | None = None,
+    prefer_non_kyc: bool = False,
 ) -> SelectionResult:
     """Select an eligible account by applying availability checks and routing strategy.
 
@@ -138,9 +147,13 @@ def select_account(
             secondary quota window resets sooner.
         routing_strategy: Balancing strategy used to pick from the effective
             pool (``"primary_drain"``, ``"high_waterline"``,
-            ``"capacity_weighted"``, or ``"usage_weighted"``).
+            ``"capacity_weighted"``, ``"usage_weighted"``, or
+            ``"least_loaded"``).
             Eligible starred accounts are selected before the configured
-            routing strategy runs. Primary-drain routes deterministically to
+            routing strategy runs. In ``least_loaded`` mode, selection stays
+            within the starred pool until its aggregate active pressure reaches
+            80%, then expands to all eligible accounts. Primary-drain routes
+            deterministically to
             accounts with a recent primary-window drain signal and falls back
             to capacity-weighted routing otherwise. High-waterline routes to a
             meaningfully underused account when one exists and also falls back
@@ -150,6 +163,13 @@ def select_account(
             account exists.
         deterministic_probe: Whether capacity-weighted routing should use a
             deterministic probe order instead of random weighted choice.
+        claimed_probe_account_id: Account identifier atomically claimed by the
+            runtime probe scheduler. The override is honored only when the
+            account remains available and in the PROBING tier.
+        prefer_non_kyc: Prefer the non-KYC subset within the highest-priority
+            effective health tier. KYC accounts remain a fallback when that
+            tier has no available non-KYC account. A claimed recovery probe
+            remains an explicit cadence-controlled override.
 
     Returns:
         A ``SelectionResult`` containing the selected ``AccountState`` and no
@@ -202,6 +222,11 @@ def select_account(
         available.append(state)
 
     if not available:
+
+        def _backoff_expires_at(state: AccountState) -> float:
+            backoff = min(300, 30 * (2 ** (state.error_count - 3)))
+            return (state.last_error_at or 0.0) + backoff
+
         hard_blocked_exists = any(
             state.status
             in (
@@ -213,11 +238,6 @@ def select_account(
             for state in all_states
         )
         if allow_backoff_fallback and (len(in_error_backoff) > 1 or (in_error_backoff and hard_blocked_exists)):
-
-            def _backoff_expires_at(s: AccountState) -> float:
-                backoff = min(300, 30 * (2 ** (s.error_count - 3)))
-                return (s.last_error_at or 0.0) + backoff
-
             available.append(min(in_error_backoff, key=_backoff_expires_at))
         else:
             deactivated = [s for s in all_states if s.status == AccountStatus.DEACTIVATED]
@@ -234,12 +254,20 @@ def select_account(
             reset_candidates = [s.reset_at for s in rate_limited if s.reset_at]
             reset_candidates.extend(s.reset_at for s in quota_exceeded if s.reset_at)
             cooldowns = [s.cooldown_until for s in all_states if s.cooldown_until and s.cooldown_until > current]
-            recoverable_at = [float(value) for value in reset_candidates] + cooldowns
+            error_backoff_recovery = [
+                recovery_at for state in in_error_backoff if (recovery_at := _backoff_expires_at(state)) > current
+            ]
+            recoverable_at = [float(value) for value in reset_candidates] + cooldowns + error_backoff_recovery
             if recoverable_at:
                 wait_seconds = max(0.0, min(recoverable_at) - current)
+                message = (
+                    f"Accounts are temporarily unavailable. Try again in {wait_seconds:.0f}s"
+                    if error_backoff_recovery
+                    else f"Rate limit exceeded. Try again in {wait_seconds:.0f}s"
+                )
                 return SelectionResult(
                     None,
-                    f"Rate limit exceeded. Try again in {wait_seconds:.0f}s",
+                    message,
                     retry_after_seconds=wait_seconds,
                 )
             return SelectionResult(None, "No available accounts")
@@ -252,8 +280,28 @@ def select_account(
     healthy = [s for s in available if s.health_tier == HEALTH_TIER_HEALTHY]
     probing = [s for s in available if s.health_tier == HEALTH_TIER_PROBING]
     draining = [s for s in available if s.health_tier == HEALTH_TIER_DRAINING]
+    claimed_probe = next(
+        (state for state in probing if state.account_id == claimed_probe_account_id),
+        None,
+    )
+    if claimed_probe is not None:
+        return SelectionResult(claimed_probe, None, recovery_probe=True)
     effective_pool = healthy or probing or draining or available
-    starred_account = _select_starred_account(available)
+    starred_pool = available
+    if prefer_non_kyc:
+        non_kyc_effective_pool = [state for state in effective_pool if not state.kyc_enabled]
+        if non_kyc_effective_pool:
+            effective_pool = non_kyc_effective_pool
+        # With risk-routing preference enabled, starred routing is another
+        # soft preference inside the already-selected health tier. The legacy
+        # starred cross-tier behavior remains unchanged for other traffic.
+        starred_pool = effective_pool
+    if routing_strategy == "least_loaded":
+        starred_effective_pool = [state for state in effective_pool if state.primary_drain_priority_enabled]
+        if starred_effective_pool and _starred_pool_pressure(starred_effective_pool) < STARRED_POOL_FALLBACK_PRESSURE:
+            return SelectionResult(_select_least_loaded_account(starred_effective_pool), None)
+        return SelectionResult(_select_least_loaded_account(effective_pool), None)
+    starred_account = _select_starred_account(starred_pool)
     if starred_account is not None:
         return SelectionResult(starred_account, None)
     reset_primer = _select_reset_primer_account(effective_pool, current)
@@ -370,6 +418,29 @@ def _select_high_waterline_account(available: list[AccountState]) -> AccountStat
     if _remaining_percent_for_waterline(selected) < average_remaining + HIGH_WATERLINE_MARGIN_PCT:
         return None
     return selected
+
+
+def _select_least_loaded_account(available: list[AccountState]) -> AccountState:
+    candidate_pool = _min_group_source_candidates(available)
+    return min(
+        candidate_pool,
+        key=lambda state: (
+            max(0.0, float(state.active_load_ratio)),
+            state.last_selected_at or 0.0,
+            state.secondary_used_percent if state.secondary_used_percent is not None else 0.0,
+            state.used_percent if state.used_percent is not None else 0.0,
+            state.configured_priority if state.configured_priority > 0 else 1,
+            state.account_id,
+        ),
+    )
+
+
+def _starred_pool_pressure(states: list[AccountState]) -> float:
+    """Return mean active concurrency pressure for the eligible starred pool."""
+
+    if not states:
+        return 1.0
+    return sum(max(0.0, float(state.active_load_ratio)) for state in states) / len(states)
 
 
 def _select_starred_account(available: list[AccountState]) -> AccountState | None:
@@ -540,7 +611,6 @@ def evaluate_health_tier(
     drain_entered_at: float | None = None,
     probe_success_streak: int = 0,
     drain_primary_threshold_pct: float = DRAIN_PRIMARY_THRESHOLD_PCT,
-    drain_secondary_threshold_pct: float = DRAIN_SECONDARY_THRESHOLD_PCT,
     drain_error_window_seconds: float = DRAIN_ERROR_WINDOW_SECONDS,
     drain_error_count_threshold: int = DRAIN_ERROR_COUNT_THRESHOLD,
     probe_quiet_seconds: float = PROBE_QUIET_SECONDS,
@@ -559,9 +629,6 @@ def evaluate_health_tier(
     should_drain = False
 
     if state.used_percent is not None and state.used_percent >= drain_primary_threshold_pct:
-        should_drain = True
-
-    if state.secondary_used_percent is not None and state.secondary_used_percent >= drain_secondary_threshold_pct:
         should_drain = True
 
     if (

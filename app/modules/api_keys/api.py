@@ -14,6 +14,7 @@ from app.modules.api_keys.schemas import (
     ApiKeyUpdateRequest,
     ApiKeyUsage7DayResponse,
     ApiKeyUsageSummaryResponse,
+    GroupPreference,
     LimitRuleResponse,
 )
 from app.modules.api_keys.service import (
@@ -42,9 +43,10 @@ def _to_response(row: ApiKeyData) -> ApiKeyResponse:
         enforced_reasoning_effort=row.enforced_reasoning_effort,
         enforced_service_tier=row.enforced_service_tier,
         kyc_only=row.kyc_only,
+        codex_risk_routing_mode=row.codex_risk_routing_mode,
         allowed_groups=row.allowed_groups,
         preferred_groups=[
-            {"group": preference.group, "priority": preference.priority} for preference in row.preferred_groups
+            GroupPreference(group=preference.group, priority=preference.priority) for preference in row.preferred_groups
         ],
         expires_at=row.expires_at,
         is_active=row.is_active,
@@ -140,6 +142,7 @@ async def create_api_key(
                 enforced_reasoning_effort=payload.enforced_reasoning_effort,
                 enforced_service_tier=payload.enforced_service_tier,
                 kyc_only=False,
+                codex_risk_routing_mode=payload.codex_risk_routing_mode,
                 allowed_groups=_allowed_groups_from_legacy_kyc(
                     payload.allowed_groups,
                     legacy_kyc_only=payload.kyc_only,
@@ -186,6 +189,8 @@ async def update_api_key(
     update = ApiKeyUpdateData(
         kyc_only=False,
         kyc_only_set="kyc_only" in fields,
+        codex_risk_routing_mode=payload.codex_risk_routing_mode,
+        codex_risk_routing_mode_set="codex_risk_routing_mode" in fields,
         name=payload.name,
         name_set="name" in fields,
         allowed_models=payload.allowed_models,

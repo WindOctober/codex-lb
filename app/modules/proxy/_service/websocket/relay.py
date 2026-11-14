@@ -20,6 +20,11 @@ from app.core.clients.proxy_websocket import (
 from app.core.errors import OpenAIErrorEnvelope, openai_error, response_failed_event
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import parse_sse_event
+from app.core.openai.upstream_error_sanitization import (
+    append_upstream_error_diagnostics,
+    sanitized_upstream_error_from_event_payload,
+    upstream_error_diagnostics_from_event_payload,
+)
 from app.core.types import JsonValue
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.db.models import Account
@@ -86,11 +91,14 @@ def _websocket_receive_timeout_for_pending_requests(
     *,
     proxy_request_budget_seconds: float,
     stream_idle_timeout_seconds: float,
+    upstream_idle_since: float | None = None,
 ) -> _WebSocketReceiveTimeout | None:
     if not pending_requests:
         return None
 
     idle_timeout_seconds = max(0.001, stream_idle_timeout_seconds)
+    if upstream_idle_since is not None:
+        idle_timeout_seconds = max(0.0, upstream_idle_since + idle_timeout_seconds - time.monotonic())
     request_deadline = min(
         (
             request_or_started_at + proxy_request_budget_seconds
@@ -235,6 +243,26 @@ class _WebSocketRelayService(Protocol):
         reservation: ApiKeyUsageReservationData | None,
     ) -> None: ...
 
+    async def _complete_codex_session_inference(
+        self,
+        *,
+        thread_activity_id: str | None,
+        turn_identity_key: str | None,
+        activity_generation: int | None,
+    ) -> None: ...
+
+    async def _persist_codex_cyber_policy_escalation(
+        self,
+        *,
+        session_policy_id: str | None,
+        error_code: str | None,
+    ) -> None: ...
+
+    async def _complete_websocket_codex_activity(
+        self,
+        request_state: _WebSocketRequestState,
+    ) -> None: ...
+
     async def _release_websocket_reservation_with_retry(
         self,
         reservation: ApiKeyUsageReservationData,
@@ -373,6 +401,7 @@ class _WebSocketRelayService(Protocol):
         pending_lock: anyio.Lock,
         proxy_request_budget_seconds: float,
         stream_idle_timeout_seconds: float,
+        upstream_last_received_at: float | None = None,
     ) -> _WebSocketReceiveTimeout | None: ...
 
     async def _process_upstream_websocket_text(
@@ -459,6 +488,19 @@ class _WebSocketRelayService(Protocol):
 
 
 class _WebSocketRelayMixin:
+    async def _complete_websocket_codex_activity(
+        self: _WebSocketRelayService,
+        request_state: _WebSocketRequestState,
+    ) -> None:
+        if request_state.codex_activity_terminal_scheduled:
+            return
+        request_state.codex_activity_terminal_scheduled = True
+        await self._complete_codex_session_inference(
+            thread_activity_id=request_state.codex_thread_activity_id,
+            turn_identity_key=request_state.codex_turn_identity_key,
+            activity_generation=request_state.codex_activity_generation,
+        )
+
     async def _write_websocket_log_before_deadline(
         self: _WebSocketRelayService,
         request_state: _WebSocketRequestState,
@@ -542,18 +584,12 @@ class _WebSocketRelayMixin:
 
             guardian_task = asyncio.create_task(
                 guard_accounting(),
-                name=(
-                    "direct-websocket-discarded-guardian-"
-                    f"{accounting.request_state.request_id}"
-                ),
+                name=(f"direct-websocket-discarded-guardian-{accounting.request_state.request_id}"),
             )
             _track_existing_background_task(
                 self._proxy_cleanup_tasks,
                 guardian_task,
-                label=(
-                    "direct WebSocket discarded guardian "
-                    f"request_id={accounting.request_state.request_id}"
-                ),
+                label=(f"direct WebSocket discarded guardian request_id={accounting.request_state.request_id}"),
             )
 
             def recover_prestart_cancellation(completed: asyncio.Task[None]) -> None:
@@ -623,15 +659,10 @@ class _WebSocketRelayMixin:
                         reservation=accounting.api_key_reservation,
                         api_key=accounting.request_state.api_key or api_key,
                         error_code="stream_incomplete",
-                        error_message=(
-                            "Upstream WebSocket closed before discarded response completed"
-                        ),
+                        error_message=("Upstream WebSocket closed before discarded response completed"),
                     ),
                     name=f"direct-websocket-discarded-settlement-{accounting.request_state.request_id}",
-                    label=(
-                        "direct WebSocket discarded settlement "
-                        f"request_id={accounting.request_state.request_id}"
-                    ),
+                    label=(f"direct WebSocket discarded settlement request_id={accounting.request_state.request_id}"),
                 )
 
         async def reconcile_late_receive(message: UpstreamWebSocketMessage) -> None:
@@ -734,6 +765,7 @@ class _WebSocketRelayMixin:
                     pending_lock=pending_lock,
                     proxy_request_budget_seconds=proxy_request_budget_seconds,
                     stream_idle_timeout_seconds=stream_idle_timeout_seconds,
+                    upstream_last_received_at=upstream_control.last_received_at,
                 )
                 try:
                     if receive_timeout is not None and receive_timeout.timeout_seconds <= 0:
@@ -870,6 +902,7 @@ class _WebSocketRelayMixin:
                     upstream_control.reconnect_requested = True
                     break
                 if message.kind == "text" and message.text is not None:
+                    upstream_control.last_received_at = time.monotonic()
                     downstream_activity.mark()
                     downstream_text = await self._process_upstream_websocket_text(
                         getattr(message, "raw_text", None) or message.text,
@@ -931,6 +964,7 @@ class _WebSocketRelayMixin:
                             break
                     continue
                 if message.kind == "binary" and message.data is not None:
+                    upstream_control.last_received_at = time.monotonic()
                     downstream_activity.mark()
                     await self._send_downstream_websocket_bytes(
                         websocket,
@@ -1106,9 +1140,7 @@ class _WebSocketRelayMixin:
                 upstream_control.suppress_downstream_event = True
                 return text
 
-            discarded_count = len(upstream_control.discarded_request_accounting) + len(
-                anonymous_discarded
-            )
+            discarded_count = len(upstream_control.discarded_request_accounting) + len(anonymous_discarded)
             anonymous_terminal_candidate_count = _anonymous_terminal_candidate_count(
                 pending_requests,
                 discarded_response_ids=upstream_control.discarded_response_ids,
@@ -1165,9 +1197,7 @@ class _WebSocketRelayMixin:
                 upstream_control.suppress_downstream_event = True
                 return text
 
-            if response_id is None and (
-                discarded_count or upstream_control.discarded_response_ids
-            ):
+            if response_id is None and (discarded_count or upstream_control.discarded_response_ids):
                 upstream_control.retire_ambiguous_transport = True
                 upstream_control.suppress_downstream_event = True
                 return text
@@ -1261,15 +1291,11 @@ class _WebSocketRelayMixin:
                     event=grouped_event,
                     event_type=grouped_event_type,
                     payload=grouped_payload,
-                    accounting_event=(
-                        accounting_event if grouped_request_state is grouped_usage_owner else None
-                    ),
+                    accounting_event=(accounting_event if grouped_request_state is grouped_usage_owner else None),
                     accounting_event_type=(
                         accounting_event_type if grouped_request_state is grouped_usage_owner else None
                     ),
-                    accounting_payload=(
-                        accounting_payload if grouped_request_state is grouped_usage_owner else None
-                    ),
+                    accounting_payload=(accounting_payload if grouped_request_state is grouped_usage_owner else None),
                     api_key=api_key,
                     upstream_control=upstream_control,
                     response_create_gate=response_create_gate,
@@ -1287,6 +1313,14 @@ class _WebSocketRelayMixin:
                 upstream_control.suppress_downstream_event = True
                 return text
             return sanitize_upstream_websocket_event_text(text)
+
+        await self._persist_codex_cyber_policy_escalation(
+            session_policy_id=request_state.affinity_policy.session_policy_id,
+            error_code=_normalize_error_code(
+                _websocket_event_error_code(event_type, payload),
+                _websocket_event_error_type(event_type, payload),
+            ),
+        )
 
         retry_is_previous_response_not_found = is_previous_response_not_found_event
         retry_error_code = _websocket_precreated_retry_error_code(
@@ -1396,6 +1430,7 @@ class _WebSocketRelayMixin:
         proxy_request_budget_seconds: float,
         stream_idle_timeout_seconds: float,
         response_created_timeout_seconds: float | None = None,
+        upstream_last_received_at: float | None = None,
     ) -> _WebSocketReceiveTimeout | None:
         async with pending_lock:
             requests = list(pending_requests)
@@ -1411,10 +1446,32 @@ class _WebSocketRelayMixin:
                 and request_state.response_id is None
                 and request_state.awaiting_response_created
             ]
+        # Local wakeups are not upstream activity. A later turn on an idle
+        # socket starts fresh, but cannot extend an older pending turn.
+        oldest_submission = (
+            min(
+                (
+                    request.http_bridge_send_completed_at
+                    or request.websocket_send_completed_at
+                    or request.http_bridge_send_started_at
+                    or request.websocket_send_started_at
+                    or request.started_at
+                )
+                for request in requests
+            )
+            if requests
+            else None
+        )
+        idle_since = (
+            max(oldest_submission, upstream_last_received_at)
+            if oldest_submission is not None and upstream_last_received_at is not None
+            else oldest_submission
+        )
         receive_timeout = _websocket_receive_timeout_for_pending_requests(
             requests,
             proxy_request_budget_seconds=proxy_request_budget_seconds,
             stream_idle_timeout_seconds=stream_idle_timeout_seconds,
+            upstream_idle_since=idle_since,
         )
         if not response_created_deadlines:
             return receive_timeout
@@ -1482,13 +1539,9 @@ class _WebSocketRelayMixin:
                     resolution_future = request_state.discarded_accounting_resolution_future
                     request_state.discarded_accounting_resolution_future = None
                     existing_accounting = (
-                        upstream_control.discarded_request_accounting.get(
-                            request_state.response_id
-                        )
+                        upstream_control.discarded_request_accounting.get(request_state.response_id)
                         if request_state.response_id is not None
-                        else upstream_control.anonymous_discarded_request_accounting.get(
-                            request_state.request_id
-                        )
+                        else upstream_control.anonymous_discarded_request_accounting.get(request_state.request_id)
                     )
                     if existing_accounting is not None:
                         if existing_accounting.resolution_future is None:
@@ -1503,19 +1556,15 @@ class _WebSocketRelayMixin:
                     self._enroll_discarded_accounting_guardian(
                         discarded_accounting,
                         api_key=request_state.api_key or api_key,
-                        error_message=(
-                            "Upstream WebSocket closed before discarded response completed"
-                        ),
+                        error_message=("Upstream WebSocket closed before discarded response completed"),
                     )
                     if request_state.response_id is not None:
                         upstream_control.discarded_response_ids.add(request_state.response_id)
-                        upstream_control.discarded_request_accounting[request_state.response_id] = (
+                        upstream_control.discarded_request_accounting[request_state.response_id] = discarded_accounting
+                    else:
+                        upstream_control.anonymous_discarded_request_accounting[request_state.request_id] = (
                             discarded_accounting
                         )
-                    else:
-                        upstream_control.anonymous_discarded_request_accounting[
-                            request_state.request_id
-                        ] = discarded_accounting
                     request_state.api_key_reservation = None
             if not expired_requests:
                 return False
@@ -1552,13 +1601,9 @@ class _WebSocketRelayMixin:
                 resolution_future = request_state.discarded_accounting_resolution_future
                 request_state.discarded_accounting_resolution_future = None
                 existing_accounting = (
-                    upstream_control.discarded_request_accounting.get(
-                        request_state.response_id
-                    )
+                    upstream_control.discarded_request_accounting.get(request_state.response_id)
                     if request_state.response_id is not None
-                    else upstream_control.anonymous_discarded_request_accounting.get(
-                        request_state.request_id
-                    )
+                    else upstream_control.anonymous_discarded_request_accounting.get(request_state.request_id)
                 )
                 if existing_accounting is not None:
                     if existing_accounting.resolution_future is None:
@@ -1573,9 +1618,7 @@ class _WebSocketRelayMixin:
                 self._enroll_discarded_accounting_guardian(
                     discarded_accounting,
                     api_key=request_state.api_key or api_key,
-                    error_message=(
-                        "Upstream WebSocket closed before discarded response completed"
-                    ),
+                    error_message=("Upstream WebSocket closed before discarded response completed"),
                 )
                 if request_state.response_id is not None:
                     upstream_control.discarded_response_ids.add(request_state.response_id)
@@ -1620,6 +1663,8 @@ class _WebSocketRelayMixin:
             request_state.usage_charges.append(charge)
         if not schedule_request_log or request_state.skip_request_log:
             return
+
+        api_key = request_state.api_key
 
         response_id = response.id if response is not None and response.id else request_state.response_id
         response_id = response_id or request_state.request_log_id or request_state.request_id
@@ -1688,6 +1733,7 @@ class _WebSocketRelayMixin:
         upstream_control: _WebSocketUpstreamControl,
         response_create_gate: asyncio.Semaphore | None,
     ) -> None:
+        await self._complete_websocket_codex_activity(request_state)
         status = "success"
         error_code = None
         error_message = None
@@ -1716,6 +1762,11 @@ class _WebSocketRelayMixin:
             usage = event.response.usage if event and event.response else None
             if event and event.response and event.response.id:
                 response_id = event.response.id
+
+        await self._persist_codex_cyber_policy_escalation(
+            session_policy_id=request_state.affinity_policy.session_policy_id,
+            error_code=error_code,
+        )
 
         accounting_response = accounting_event.response if accounting_event is not None else None
         accounting_usage = accounting_response.usage if accounting_response is not None else None
@@ -1773,8 +1824,7 @@ class _WebSocketRelayMixin:
             if not settlement_finished:
                 if _stream_settlement_has_authoritative_usage(settlement):
                     logger.error(
-                        "Authoritative WebSocket settlement interrupted; reservation retained "
-                        "request_id=%s",
+                        "Authoritative WebSocket settlement interrupted; reservation retained request_id=%s",
                         request_state.request_log_id or request_state.request_id,
                     )
                 else:
@@ -1806,6 +1856,21 @@ class _WebSocketRelayMixin:
         reasoning_tokens = (
             usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None
         )
+        diagnostic_payload = accounting_payload if accounting_payload is not None else payload
+        sanitized_persisted_error = sanitized_upstream_error_from_event_payload(payload)
+        persisted_error_code = error_code
+        persisted_public_message = error_message
+        if sanitized_persisted_error is not None:
+            sanitized_code = sanitized_persisted_error.get("code")
+            sanitized_message = sanitized_persisted_error.get("message")
+            if isinstance(sanitized_code, str):
+                persisted_error_code = sanitized_code
+            if isinstance(sanitized_message, str):
+                persisted_public_message = sanitized_message
+        persisted_error_message = append_upstream_error_diagnostics(
+            persisted_public_message,
+            upstream_error_diagnostics_from_event_payload(diagnostic_payload),
+        )
         if not request_state.skip_request_log:
             await self._write_websocket_log_before_deadline(
                 request_state,
@@ -1816,8 +1881,8 @@ class _WebSocketRelayMixin:
                     model=request_state.model or "",
                     latency_ms=latency_ms,
                     status=status,
-                    error_code=error_code,
-                    error_message=error_message,
+                    error_code=persisted_error_code,
+                    error_message=persisted_error_message,
                     input_tokens=usage.input_tokens if usage else None,
                     output_tokens=usage.output_tokens if usage else None,
                     cached_input_tokens=cached_input_tokens,
@@ -1853,6 +1918,7 @@ class _WebSocketRelayMixin:
         upstream_control: _WebSocketUpstreamControl,
         response_create_gate: asyncio.Semaphore | None,
     ) -> None:
+        api_key = request_state.api_key
         _release_websocket_response_create_gate(request_state, response_create_gate)
         self._release_request_account_model_concurrency(request_state)
         owned_api_key_reservation = api_key_reservation
@@ -1964,7 +2030,7 @@ class _WebSocketRelayMixin:
         )
         _apply_usage_charges_to_settlement(settlement, usage_charges)
         await self._settle_stream_api_key_usage_with_fallback(
-            request_state.api_key or api_key,
+            request_state.api_key,
             reservation,
             settlement,
             request_state.response_id or request_state.request_log_id or request_state.request_id,
@@ -1979,8 +2045,25 @@ class _WebSocketRelayMixin:
         error_code: str,
         error_message: str,
     ) -> None:
+        api_key = request_state.api_key
         reservation = request_state.api_key_reservation
         request_state.api_key_reservation = None
+
+        _schedule_tracked_background_task(
+            self._proxy_cleanup_tasks,
+            self._complete_websocket_codex_activity(request_state),
+            name=f"websocket-terminal-activity-{request_state.request_id}",
+            label=f"websocket terminal activity request_id={request_state.request_id}",
+        )
+        _schedule_tracked_background_task(
+            self._proxy_cleanup_tasks,
+            self._persist_codex_cyber_policy_escalation(
+                session_policy_id=request_state.affinity_policy.session_policy_id,
+                error_code=error_code,
+            ),
+            name=f"websocket-cyber-policy-{request_state.request_id}",
+            label=f"websocket cyber-policy escalation request_id={request_state.request_id}",
+        )
 
         _schedule_tracked_background_task(
             self._proxy_cleanup_tasks,
@@ -2096,12 +2179,14 @@ class _WebSocketRelayMixin:
             request_error_code: str,
             request_error_message: str,
         ) -> None:
+            request_api_key = request_state.api_key
+            await self._complete_websocket_codex_activity(request_state)
             if reservation is not None:
                 try:
                     await self._settle_or_release_failed_websocket_reservation(
                         request_state=request_state,
                         reservation=reservation,
-                        api_key=api_key,
+                        api_key=request_api_key,
                         error_code=request_error_code,
                         error_message=request_error_message,
                     )
@@ -2117,7 +2202,7 @@ class _WebSocketRelayMixin:
                 request_state,
                 lambda: self._write_request_log(
                     account_id=account_id_value,
-                    api_key=api_key,
+                    api_key=request_api_key,
                     request_id=request_state.response_id or request_state.request_log_id or request_state.request_id,
                     model=request_state.model or "",
                     latency_ms=latency_ms,
@@ -2138,6 +2223,7 @@ class _WebSocketRelayMixin:
         async def deliver_removed_requests() -> None:
             last_index = len(remaining) - 1
             for index, request_state in enumerate(remaining):
+                await self._complete_websocket_codex_activity(request_state)
                 request_error_code = request_state.error_code_override or error_code
                 request_error_message = request_state.error_message_override or error_message
                 request_error_type = request_state.error_type_override or "server_error"

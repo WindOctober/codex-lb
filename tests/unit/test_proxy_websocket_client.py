@@ -66,6 +66,7 @@ async def test_connect_responses_websocket_uses_http_transport_for_responses_wir
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=False,
         ),
@@ -113,6 +114,7 @@ async def test_http_responses_websocket_tracks_transport_cleanup_and_sanitizes_p
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=False,
         ),
@@ -255,6 +257,7 @@ async def test_connect_responses_websocket_uses_websockets_transport(monkeypatch
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=False,
         ),
@@ -281,6 +284,8 @@ async def test_connect_responses_websocket_uses_websockets_transport(monkeypatch
     assert kwargs["user_agent_header"] == "Codex CLI Test"
     assert kwargs["proxy"] is None
     assert kwargs["open_timeout"] == 7.0
+    assert kwargs["ping_interval"] == 20.0
+    assert kwargs["ping_timeout"] == 120.0
     assert kwargs["max_size"] == 4321
     additional_headers = cast(dict[str, str], kwargs["additional_headers"])
     assert additional_headers["Authorization"] == "Bearer access-token"
@@ -310,6 +315,7 @@ async def test_connect_responses_websocket_appends_required_beta_header(monkeypa
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=False,
         ),
@@ -346,6 +352,7 @@ async def test_connect_responses_websocket_maps_invalid_status(monkeypatch):
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=False,
         ),
@@ -387,6 +394,7 @@ async def test_connect_responses_websocket_uses_selected_proxy_url(monkeypatch):
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=False,
         ),
@@ -412,6 +420,7 @@ async def test_connect_responses_websocket_maps_generic_invalid_handshake(monkey
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=True,
         ),
@@ -443,6 +452,7 @@ async def test_connect_responses_websocket_maps_invalid_proxy(monkeypatch):
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=True,
         ),
@@ -473,6 +483,7 @@ async def test_connect_responses_websocket_sanitizes_os_error_text(monkeypatch):
         lambda: SimpleNamespace(
             upstream_base_url="https://chatgpt.com/backend-api",
             upstream_connect_timeout_seconds=7.0,
+            proxy_downstream_websocket_idle_timeout_seconds=120.0,
             max_sse_event_bytes=4321,
             upstream_websocket_trust_env=True,
         ),

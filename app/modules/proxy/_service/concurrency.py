@@ -76,6 +76,33 @@ class _ConcurrencyRuntimeMixin:
             limit=self._http_bridge_account_model_connect_limit(),
         )
 
+    def _account_model_load_ratios(
+        self: _ConcurrencyRuntimeService,
+        model: str | None,
+        *,
+        include_http_bridge_pressure: bool,
+    ) -> dict[str, float]:
+        request_counts = self._account_model_concurrency.active_counts(model=model)
+        session_counts = (
+            self._http_bridge_account_model_sessions.active_counts(model=model) if include_http_bridge_pressure else {}
+        )
+        account_ids = request_counts.keys() | session_counts.keys()
+        request_limits = [self._account_model_concurrency_limit()]
+        if include_http_bridge_pressure:
+            request_limits.append(self._http_bridge_account_model_connect_limit())
+        session_limit = self._http_bridge_account_model_session_limit() if include_http_bridge_pressure else 0
+        return {
+            account_id: max(
+                _normalized_concurrency_pressure(request_counts.get(account_id, 0), request_limits),
+                (
+                    _normalized_concurrency_pressure(session_counts.get(account_id, 0), [session_limit])
+                    if include_http_bridge_pressure
+                    else 0.0
+                ),
+            )
+            for account_id in account_ids
+        }
+
     def _http_bridge_session_request_budget_full(
         self: _ConcurrencyRuntimeService,
         session: _HTTPBridgeSession,
@@ -198,3 +225,10 @@ class _ConcurrencyRuntimeMixin:
                 f"All eligible accounts are at the local account/model concurrency budget for {model_label}"
             ),
         )
+
+
+def _normalized_concurrency_pressure(active: int, limits: list[int]) -> float:
+    positive_limits = [limit for limit in limits if limit > 0]
+    if not positive_limits:
+        return float(active)
+    return max(float(active) / float(limit) for limit in positive_limits)

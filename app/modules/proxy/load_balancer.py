@@ -2,16 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import time
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Iterable, Literal
 
 from app.core import usage as usage_core
-from app.core.account_groups import account_builtin_group_names
+from app.core.account_groups import account_group_names
 from app.core.account_priorities import account_configured_priority, account_routing_priority
 from app.core.balancer import (
     DEFAULT_ROUTING_STRATEGY,
@@ -35,22 +34,27 @@ from app.core.resilience.circuit_breaker import are_all_account_circuit_breakers
 from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
 from app.core.usage.quota import apply_usage_quota
-from app.core.usage.types import UsageWindowRow
 from app.core.utils.time import utcnow
 from app.db.models import (
     ACCOUNT_PROVIDER_API_KEY,
+    LEGACY_STICKY_TENANT_ID,
     Account,
-    AccountGroupMembership,
     AccountStatus,
     AdditionalUsageHistory,
     StickySessionKind,
     UsageHistory,
 )
-from app.modules.proxy._service.upstream_account import _account_supports_required_upstream_wire_api
+from app.modules.proxy._service.upstream_account import (
+    _account_supports_required_upstream_wire_api,
+    _clone_account_snapshot,
+    _supported_models_for_account,
+)
 from app.modules.proxy.account_cache import get_account_selection_cache
-from app.modules.proxy.additional_model_limits import get_additional_quota_key_for_model_id
 from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
-from app.modules.usage.additional_quota_keys import canonicalize_additional_quota_key
+from app.modules.usage.additional_quota_keys import (
+    canonicalize_additional_quota_key,
+    get_additional_quota_key_for_model,
+)
 
 if TYPE_CHECKING:
     from app.modules.accounts.repository import AccountsRepository
@@ -75,6 +79,12 @@ NO_PLAN_SUPPORT_FOR_MODEL = "no_plan_support_for_model"
 UPSTREAM_CAPABILITY_UNAVAILABLE = "upstream_capability_unavailable"
 ADDITIONAL_QUOTA_DATA_UNAVAILABLE = "additional_quota_data_unavailable"
 NO_ADDITIONAL_QUOTA_ELIGIBLE_ACCOUNTS = "no_additional_quota_eligible_accounts"
+KYC_ROUTE_UNAVAILABLE = "kyc_route_unavailable"
+CODEX_SESSION_ACCOUNT_CLASS_CONFLICT = "codex_session_account_class_conflict"
+_CODEX_SESSION_ACCOUNT_CLASS_CONFLICT_MESSAGE = (
+    "Codex session sticky affinity conflicts with its established KYC routing class."
+)
+type KycRequirement = Literal["any", "required", "forbidden"]
 
 
 @dataclass
@@ -97,6 +107,7 @@ class AccountSelection:
     error_message: str | None
     error_code: str | None = None
     retry_after_seconds: float | None = None
+    recovery_probe: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +138,7 @@ class LoadBalancer:
         sticky_key: str | None = None,
         *,
         sticky_kind: StickySessionKind | None = None,
+        sticky_tenant_id: str = LEGACY_STICKY_TENANT_ID,
         reallocate_sticky: bool = False,
         sticky_max_age_seconds: int | None = None,
         prefer_earlier_reset_accounts: bool = False,
@@ -137,16 +149,28 @@ class LoadBalancer:
         exclude_account_ids: Collection[str] | None = None,
         kyc_only: bool | None = None,
         kyc_routing_enforcement_enabled: bool = False,
+        kyc_requirement: KycRequirement = "any",
+        prefer_non_kyc: bool = False,
         allowed_groups: Collection[str] | None = None,
         preferred_group_priorities: dict[str, int] | None = None,
         budget_threshold_pct: float = 95.0,
         ignore_five_hour_limit: bool = False,
         required_upstream_wire_api: str | None = None,
+        allow_recovery_probe: bool = True,
+        allow_sticky_mutation: bool = True,
+        enforce_sticky_kyc_class: bool = False,
+        rebind_to_starred_priority: bool = False,
+        active_load_by_account: dict[str, float] | None = None,
     ) -> AccountSelection:
         excluded_ids = set(exclude_account_ids or ())
         scoped_account_ids = None if account_ids is None else set(account_ids)
         normalized_allowed_groups = _normalize_group_filter(allowed_groups)
         normalized_preferred_group_priorities = _normalize_group_priorities(preferred_group_priorities)
+        effective_kyc_requirement = _effective_kyc_requirement(
+            kyc_requirement,
+            legacy_kyc_only=kyc_only,
+            legacy_enforcement_enabled=kyc_routing_enforcement_enabled,
+        )
 
         async def load_selection_inputs() -> _SelectionInputs:
             selection_inputs = await self._load_selection_inputs(
@@ -158,6 +182,30 @@ class LoadBalancer:
                 routing_strategy=routing_strategy,
                 ignore_five_hour_limit=ignore_five_hour_limit,
             )
+            if selection_inputs.accounts and effective_kyc_requirement != "any":
+                kyc_filtered_accounts = _filter_accounts_for_kyc_requirement(
+                    selection_inputs.accounts,
+                    effective_kyc_requirement,
+                )
+                selection_inputs = _SelectionInputs(
+                    accounts=kyc_filtered_accounts,
+                    latest_primary=selection_inputs.latest_primary,
+                    latest_secondary=selection_inputs.latest_secondary,
+                    primary_drain_scores=selection_inputs.primary_drain_scores,
+                    runtime_accounts=selection_inputs.runtime_accounts,
+                    error_message=(
+                        selection_inputs.error_message
+                        if kyc_filtered_accounts
+                        else _kyc_requirement_error_message(effective_kyc_requirement)
+                    ),
+                    error_code=(
+                        selection_inputs.error_code
+                        if kyc_filtered_accounts
+                        else KYC_ROUTE_UNAVAILABLE
+                        if effective_kyc_requirement == "required"
+                        else None
+                    ),
+                )
             if required_upstream_wire_api and selection_inputs.accounts:
                 capable_accounts = [
                     account
@@ -208,6 +256,29 @@ class LoadBalancer:
             set_normal()
 
         if selection_inputs.error_code is not None and not selection_inputs.accounts:
+            if (
+                sticky_key is not None
+                and sticky_kind is not None
+                and enforce_sticky_kyc_class
+                and effective_kyc_requirement != "any"
+            ):
+                async with self._repo_factory() as repos:
+                    if await self._sticky_mapping_conflicts_with_kyc_requirement(
+                        sticky_key=sticky_key,
+                        sticky_kind=sticky_kind,
+                        sticky_tenant_id=sticky_tenant_id,
+                        sticky_max_age_seconds=sticky_max_age_seconds,
+                        allow_sticky_mutation=allow_sticky_mutation,
+                        states=[],
+                        accounts_repo=repos.accounts,
+                        sticky_repo=repos.sticky_sessions,
+                        kyc_requirement=effective_kyc_requirement,
+                    ):
+                        return AccountSelection(
+                            account=None,
+                            error_message=_CODEX_SESSION_ACCOUNT_CLASS_CONFLICT_MESSAGE,
+                            error_code=CODEX_SESSION_ACCOUNT_CLASS_CONFLICT,
+                        )
             return AccountSelection(
                 account=None,
                 error_message=selection_inputs.error_message,
@@ -215,7 +286,9 @@ class LoadBalancer:
             )
 
         selected_snapshot: Account | None = None
+        selected_recovery_probe = False
         error_message: str | None = None
+        error_code: str | None = None
         retry_after_seconds: float | None = None
         selected_states: list[AccountState] = []
         selected_account_map: dict[str, Account] = {}
@@ -232,13 +305,18 @@ class LoadBalancer:
                     runtime=self._runtime,
                     preferred_group_priorities=normalized_preferred_group_priorities,
                     ignore_five_hour_limit=ignore_five_hour_limit,
+                    active_load_by_account=active_load_by_account,
                 )
+
+                claimed_probe_account_id = await self._claim_due_probe(states) if allow_recovery_probe else None
 
                 result = _select_account_preferring_budget_safe(
                     states,
                     prefer_earlier_reset=prefer_earlier_reset_accounts,
                     routing_strategy=routing_strategy,
                     budget_threshold_pct=budget_threshold_pct,
+                    claimed_probe_account_id=claimed_probe_account_id,
+                    prefer_non_kyc=prefer_non_kyc,
                 )
 
                 selected_account_map = account_map
@@ -246,6 +324,13 @@ class LoadBalancer:
                 for state in states:
                     account = account_map.get(state.account_id)
                     if account is None:
+                        continue
+                    if (
+                        result.recovery_probe
+                        and result.account is not None
+                        and state.account_id == result.account.account_id
+                    ):
+                        selected_states.append(state)
                         continue
                     await self._sync_runtime_state_for_account(
                         account,
@@ -271,6 +356,7 @@ class LoadBalancer:
                         selected_snapshot.status = result.account.status
                         selected_snapshot.deactivation_reason = result.account.deactivation_reason
                         selected_snapshot.reset_at = selected_reset_at
+                        selected_recovery_probe = result.recovery_probe
                 else:
                     error_message = result.error_message
                     retry_after_seconds = result.retry_after_seconds
@@ -296,6 +382,7 @@ class LoadBalancer:
                 if selected_snapshot is not None and selected_snapshot.id in stale_account_ids:
                     if attempt >= _MAX_SELECTION_ATTEMPTS:
                         selected_snapshot = None
+                        selected_recovery_probe = False
                         error_message = None
                         retry_after_seconds = None
                         break
@@ -307,6 +394,7 @@ class LoadBalancer:
                             error_code=selection_inputs.error_code,
                         )
                     selected_snapshot = None
+                    selected_recovery_probe = False
                     error_message = None
                     retry_after_seconds = None
                     selected_states = []
@@ -326,6 +414,7 @@ class LoadBalancer:
                             error_code=selection_inputs.error_code,
                         )
                     selected_snapshot = None
+                    selected_recovery_probe = False
                     error_message = None
                     retry_after_seconds = None
                     selected_states = []
@@ -333,7 +422,9 @@ class LoadBalancer:
                     await asyncio.sleep(0)
                     continue
 
-                if selected_snapshot is None and error_message == "No available accounts":
+                if selected_snapshot is None and (
+                    error_message == "No available accounts" or retry_after_seconds is not None
+                ):
                     runtime_recovered = any(
                         self._runtime.get(account_id, RuntimeState()).reset_at != before[0]
                         or self._runtime.get(account_id, RuntimeState()).cooldown_until != before[1]
@@ -371,6 +462,7 @@ class LoadBalancer:
                     runtime=self._runtime,
                     preferred_group_priorities=normalized_preferred_group_priorities,
                     ignore_five_hour_limit=ignore_five_hour_limit,
+                    active_load_by_account=active_load_by_account,
                 )
                 async with self._repo_factory() as repos:
                     result = await self._select_with_stickiness(
@@ -378,18 +470,33 @@ class LoadBalancer:
                         account_map=account_map,
                         sticky_key=sticky_key,
                         sticky_kind=sticky_kind,
+                        sticky_tenant_id=sticky_tenant_id,
                         reallocate_sticky=reallocate_sticky,
                         sticky_max_age_seconds=sticky_max_age_seconds,
                         budget_threshold_pct=budget_threshold_pct,
                         prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
                         routing_strategy=routing_strategy,
+                        accounts_repo=repos.accounts,
                         sticky_repo=repos.sticky_sessions,
+                        allow_recovery_probe=allow_recovery_probe,
+                        prefer_non_kyc=prefer_non_kyc,
+                        allow_sticky_mutation=allow_sticky_mutation,
+                        enforce_sticky_kyc_class=enforce_sticky_kyc_class,
+                        kyc_requirement=effective_kyc_requirement,
+                        rebind_to_starred_priority=rebind_to_starred_priority,
                     )
                     selected_account_map = account_map
                     selected_states = []
                     for state in states:
                         account = account_map.get(state.account_id)
                         if account is None:
+                            continue
+                        if (
+                            result.recovery_probe
+                            and result.account is not None
+                            and state.account_id == result.account.account_id
+                        ):
+                            selected_states.append(state)
                             continue
                         await self._sync_runtime_state_for_account(
                             account,
@@ -414,8 +521,10 @@ class LoadBalancer:
                             selected_snapshot.status = result.account.status
                             selected_snapshot.deactivation_reason = result.account.deactivation_reason
                             selected_snapshot.reset_at = selected_reset_at
+                            selected_recovery_probe = result.recovery_probe
                     else:
                         error_message = result.error_message
+                        error_code = result.error_code
                         retry_after_seconds = result.retry_after_seconds
 
                     stale_account_ids = await self._persist_selection_state(
@@ -426,7 +535,9 @@ class LoadBalancer:
                 stale_account_ids = stale_account_ids or set()
                 if selected_snapshot is not None and selected_snapshot.id in stale_account_ids:
                     selected_snapshot = None
+                    selected_recovery_probe = False
                     error_message = None
+                    error_code = None
                     retry_after_seconds = None
                     selected_states = []
                     selected_account_map = {}
@@ -459,7 +570,7 @@ class LoadBalancer:
             return AccountSelection(
                 account=None,
                 error_message=error_message,
-                error_code=None,
+                error_code=error_code,
                 retry_after_seconds=retry_after_seconds,
             )
         logger.info(
@@ -469,33 +580,51 @@ class LoadBalancer:
             bool(sticky_key),
             model,
         )
-        return AccountSelection(account=selected_snapshot, error_message=None, error_code=None)
+        return AccountSelection(
+            account=selected_snapshot,
+            error_message=None,
+            error_code=None,
+            recovery_probe=selected_recovery_probe,
+        )
 
-    async def count_routable_budget_safe_accounts(
+    async def has_structurally_eligible_non_kyc_account(
         self,
         *,
         model: str | None = None,
-        additional_limit_name: str | None = None,
         account_ids: Collection[str] | None = None,
-        exclude_account_ids: Collection[str] | None = None,
         allowed_groups: Collection[str] | None = None,
-        preferred_group_priorities: dict[str, int] | None = None,
-        budget_threshold_pct: float = 95.0,
-        routing_strategy: RoutingStrategy = DEFAULT_ROUTING_STRATEGY,
-        ignore_five_hour_limit: bool = False,
-    ) -> int:
-        account_ids = await self.routable_budget_safe_account_ids(
-            model=model,
-            additional_limit_name=additional_limit_name,
-            account_ids=account_ids,
-            exclude_account_ids=exclude_account_ids,
-            allowed_groups=allowed_groups,
-            preferred_group_priorities=preferred_group_priorities,
-            budget_threshold_pct=budget_threshold_pct,
-            routing_strategy=routing_strategy,
-            ignore_five_hour_limit=ignore_five_hour_limit,
-        )
-        return len(account_ids)
+        required_upstream_wire_api: str | None = None,
+    ) -> bool:
+        """Return whether the hard request scope contains a recoverable non-KYC account.
+
+        This intentionally ignores usage windows, runtime backoff, soft drain, budget
+        pressure, and process-local concurrency. A one-time session risk decision must
+        not become permanently KYC merely because an otherwise compatible account is
+        temporarily unavailable.
+        """
+
+        scoped_account_ids = None if account_ids is None else set(account_ids)
+        normalized_allowed_groups = _normalize_group_filter(allowed_groups)
+        async with self._repo_factory() as repos:
+            accounts = await repos.accounts.list_accounts()
+            if scoped_account_ids is not None:
+                accounts = [account for account in accounts if account.id in scoped_account_ids]
+            accounts = _filter_accounts_for_allowed_groups(accounts, normalized_allowed_groups)
+            if model and (
+                _gated_limit_name_for_model(model) is None
+                or _mapped_model_has_registry_entry(model)
+                or _accounts_have_explicit_provider_support(accounts, model)
+            ):
+                accounts = _filter_accounts_for_model(accounts, model)
+            if required_upstream_wire_api is not None:
+                accounts = [
+                    account
+                    for account in accounts
+                    if _account_supports_required_upstream_wire_api(account, required_upstream_wire_api)
+                ]
+            return any(
+                account.status in _RECOVERABLE_STATUSES and not bool(account.kyc_enabled) for account in accounts
+            )
 
     async def routable_budget_safe_account_ids(
         self,
@@ -549,7 +678,9 @@ class LoadBalancer:
             return set()
 
         budget_safe_states = [
-            state for state in selectable_states if not _state_above_budget_threshold(state, budget_threshold_pct)
+            state
+            for state in selectable_states
+            if not _state_above_primary_budget_threshold(state, budget_threshold_pct)
         ]
         return {state.account_id for state in budget_safe_states or selectable_states}
 
@@ -835,6 +966,115 @@ class LoadBalancer:
                 self._account_locks[account_id] = lock
             return lock
 
+    async def _claim_due_probe(
+        self,
+        states: Iterable[AccountState],
+        *,
+        now: float | None = None,
+        accounts_repo: AccountsRepository | None = None,
+    ) -> str | None:
+        """Atomically reserve one due PROBING account for recovery traffic."""
+        settings = get_settings()
+        if not getattr(settings, "soft_drain_enabled", True):
+            return None
+
+        current = time.time() if now is None else now
+        interval_seconds = float(getattr(settings, "probe_interval_seconds", 30.0))
+        candidate_states = list(states)
+        probe_states = [state for state in candidate_states if state.health_tier == HEALTH_TIER_PROBING]
+        healthy_states = [state for state in candidate_states if state.health_tier == HEALTH_TIER_HEALTHY]
+        healthy_available = any(
+            select_account(
+                [replace(state)],
+                now=current,
+                allow_backoff_fallback=False,
+            ).account
+            is not None
+            for state in healthy_states
+        )
+        if not probe_states or not healthy_available:
+            return None
+        expected_versions = {
+            state.account_id: runtime.version
+            for state in probe_states
+            if (runtime := self._runtime.get(state.account_id)) is not None
+        }
+        candidates = sorted(
+            probe_states,
+            key=lambda state: (
+                (self._runtime.get(state.account_id) or RuntimeState()).last_selected_at or 0.0,
+                state.account_id,
+            ),
+        )
+        for state in candidates:
+            lock = await self._get_account_lock(state.account_id)
+            async with lock:
+                runtime = self._runtime.get(state.account_id)
+                if runtime is None or runtime.health_tier != HEALTH_TIER_PROBING:
+                    continue
+                if runtime.version != expected_versions.get(state.account_id):
+                    continue
+                if runtime.last_selected_at is not None and current - runtime.last_selected_at < interval_seconds:
+                    continue
+                if runtime.reset_at is not None and current < runtime.reset_at:
+                    continue
+
+                try:
+                    if accounts_repo is not None:
+                        current_account = await accounts_repo.get_by_id(state.account_id)
+                        if current_account is not None:
+                            current_account = _clone_account_snapshot(current_account)
+                    else:
+                        async with self._repo_factory() as repos:
+                            current_account = await repos.accounts.get_by_id(state.account_id)
+                            if current_account is not None:
+                                current_account = _clone_account_snapshot(current_account)
+                except Exception:
+                    logger.warning(
+                        "Unable to verify recovery probe account status account_id=%s",
+                        state.account_id,
+                        exc_info=True,
+                    )
+                    return None
+                if current_account is None:
+                    continue
+
+                persisted_reset_at = float(current_account.reset_at) if current_account.reset_at is not None else None
+                persisted_blocked_at = (
+                    float(current_account.blocked_at) if current_account.blocked_at is not None else None
+                )
+
+                candidate = replace(
+                    state,
+                    status=current_account.status,
+                    deactivation_reason=current_account.deactivation_reason,
+                    reset_at=runtime.reset_at if runtime.reset_at is not None else persisted_reset_at,
+                    blocked_at=runtime.blocked_at if runtime.blocked_at is not None else persisted_blocked_at,
+                    cooldown_until=runtime.cooldown_until,
+                    health_tier=runtime.health_tier,
+                    last_error_at=runtime.last_error_at,
+                    last_selected_at=runtime.last_selected_at,
+                    error_count=runtime.error_count,
+                )
+                eligibility = select_account(
+                    [candidate],
+                    now=current,
+                    allow_backoff_fallback=False,
+                    claimed_probe_account_id=state.account_id,
+                )
+                if eligibility.account is None:
+                    continue
+
+                runtime.last_selected_at = current
+                runtime.version += 1
+                logger.info(
+                    "Claimed recovery probe account_id=%s interval_seconds=%.3f",
+                    state.account_id,
+                    interval_seconds,
+                )
+                return state.account_id
+        return None
+
     async def _sync_runtime_state_for_account(
         self,
         account: Account,
@@ -859,12 +1099,20 @@ class LoadBalancer:
         account_map: dict[str, Account],
         sticky_key: str | None,
         sticky_kind: StickySessionKind | None,
+        sticky_tenant_id: str = LEGACY_STICKY_TENANT_ID,
         reallocate_sticky: bool,
         sticky_max_age_seconds: int | None,
         budget_threshold_pct: float = 95.0,
         prefer_earlier_reset_accounts: bool,
         routing_strategy: RoutingStrategy,
+        accounts_repo: AccountsRepository | None = None,
         sticky_repo: StickySessionsRepository | None,
+        allow_recovery_probe: bool = True,
+        prefer_non_kyc: bool = False,
+        allow_sticky_mutation: bool = True,
+        enforce_sticky_kyc_class: bool = False,
+        kyc_requirement: KycRequirement = "any",
+        rebind_to_starred_priority: bool = False,
     ) -> SelectionResult:
         if not sticky_key or not sticky_repo:
             return _select_account_preferring_budget_safe(
@@ -872,16 +1120,67 @@ class LoadBalancer:
                 prefer_earlier_reset=prefer_earlier_reset_accounts,
                 routing_strategy=routing_strategy,
                 budget_threshold_pct=budget_threshold_pct,
+                prefer_non_kyc=prefer_non_kyc,
             )
         if sticky_kind is None:
             raise ValueError("sticky_kind is required when sticky_key is provided")
 
-        existing = await self._safe_get_sticky_account_id(
+        existing, sticky_lookup_succeeded = await self._safe_get_sticky_account_id(
             sticky_repo,
             sticky_key,
             kind=sticky_kind,
+            tenant_id=sticky_tenant_id,
             max_age_seconds=sticky_max_age_seconds,
+            allow_mutation=allow_sticky_mutation,
         )
+
+        if (
+            existing is not None
+            and enforce_sticky_kyc_class
+            and kyc_requirement != "any"
+            and await self._sticky_account_conflicts_with_kyc_requirement(
+                account_id=existing,
+                states=states,
+                accounts_repo=accounts_repo,
+                kyc_requirement=kyc_requirement,
+            )
+        ):
+            if allow_sticky_mutation and reallocate_sticky:
+                await self._safe_delete_sticky_session(
+                    sticky_repo,
+                    sticky_key,
+                    kind=sticky_kind,
+                    tenant_id=sticky_tenant_id,
+                )
+                existing = None
+            else:
+                return SelectionResult(
+                    account=None,
+                    error_message=_CODEX_SESSION_ACCOUNT_CLASS_CONFLICT_MESSAGE,
+                    error_code=CODEX_SESSION_ACCOUNT_CLASS_CONFLICT,
+                )
+
+        if (
+            allow_recovery_probe
+            and sticky_lookup_succeeded
+            and existing is None
+            and sticky_kind == StickySessionKind.PROMPT_CACHE
+        ):
+            claimed_probe_account_id = await self._claim_due_probe(
+                states,
+                accounts_repo=accounts_repo,
+            )
+            if claimed_probe_account_id is not None:
+                recovery = _select_account_preferring_budget_safe(
+                    states,
+                    prefer_earlier_reset=prefer_earlier_reset_accounts,
+                    routing_strategy=routing_strategy,
+                    budget_threshold_pct=budget_threshold_pct,
+                    claimed_probe_account_id=claimed_probe_account_id,
+                    prefer_non_kyc=prefer_non_kyc,
+                )
+                if recovery.account is not None:
+                    return recovery
 
         # When the pinned account is temporarily unavailable (rate-limited,
         # error backoff) but still in the pool, pick a fallback WITHOUT
@@ -889,13 +1188,15 @@ class LoadBalancer:
         # original account — and its warm OpenAI prompt cache — once it
         # recovers.  Only reallocate_sticky=True opts in to permanent
         # reassignment.
-        persist_fallback = True
+        persist_fallback = sticky_lookup_succeeded
 
         if existing:
             pinned = next((state for state in states if state.account_id == existing), None)
             if pinned is not None:
                 priority_result: SelectionResult | None = None
-                if routing_strategy == "primary_drain" and not pinned.primary_drain_priority_enabled:
+                if (
+                    routing_strategy == "primary_drain" or rebind_to_starred_priority
+                ) and not pinned.primary_drain_priority_enabled:
                     priority_states = [state for state in states if state.primary_drain_priority_enabled]
                     if priority_states:
                         priority_result = select_account(
@@ -903,6 +1204,7 @@ class LoadBalancer:
                             prefer_earlier_reset=prefer_earlier_reset_accounts,
                             routing_strategy=routing_strategy,
                             allow_backoff_fallback=False,
+                            prefer_non_kyc=prefer_non_kyc,
                         )
                 should_rebind_to_primary_drain_priority = (
                     priority_result is not None and priority_result.account is not None
@@ -916,7 +1218,7 @@ class LoadBalancer:
                 budget_pressured = (
                     sticky_kind in (StickySessionKind.PROMPT_CACHE, StickySessionKind.CODEX_SESSION)
                     and pinned.status != AccountStatus.RATE_LIMITED
-                    and _state_above_budget_threshold(pinned, budget_threshold_pct)
+                    and _state_above_primary_budget_threshold(pinned, budget_threshold_pct)
                 )
                 rate_limit_far_away = (
                     sticky_kind == StickySessionKind.PROMPT_CACHE
@@ -930,14 +1232,16 @@ class LoadBalancer:
                         prefer_earlier_reset=prefer_earlier_reset_accounts,
                         routing_strategy=routing_strategy,
                         allow_backoff_fallback=False,
+                        prefer_non_kyc=prefer_non_kyc,
                     )
                     if pinned_result.account is not None:
-                        if sticky_max_age_seconds is not None:
+                        if allow_sticky_mutation and sticky_max_age_seconds is not None:
                             await self._safe_upsert_sticky_session(
                                 sticky_repo,
                                 sticky_key,
                                 pinned.account_id,
                                 kind=sticky_kind,
+                                tenant_id=sticky_tenant_id,
                             )
                         return pinned_result
                 else:
@@ -955,10 +1259,11 @@ class LoadBalancer:
                             routing_strategy=routing_strategy,
                             deterministic_probe=True,
                             budget_threshold_pct=budget_threshold_pct,
+                            prefer_non_kyc=prefer_non_kyc,
                         )
                         pool_also_exhausted = pool_best.account is not None and (
                             pool_best.account.account_id == pinned.account_id
-                            or _state_above_budget_threshold(pool_best.account, budget_threshold_pct)
+                            or _state_above_primary_budget_threshold(pool_best.account, budget_threshold_pct)
                         )
                         if pool_also_exhausted:
                             pinned_result = select_account(
@@ -966,14 +1271,16 @@ class LoadBalancer:
                                 prefer_earlier_reset=prefer_earlier_reset_accounts,
                                 routing_strategy=routing_strategy,
                                 allow_backoff_fallback=False,
+                                prefer_non_kyc=prefer_non_kyc,
                             )
                             if pinned_result.account is not None:
-                                if sticky_max_age_seconds is not None:
+                                if allow_sticky_mutation and sticky_max_age_seconds is not None:
                                     await self._safe_upsert_sticky_session(
                                         sticky_repo,
                                         sticky_key,
                                         pinned.account_id,
                                         kind=sticky_kind,
+                                        tenant_id=sticky_tenant_id,
                                     )
                                 return pinned_result
                     reallocate_sticky = True
@@ -991,18 +1298,25 @@ class LoadBalancer:
                         prefer_earlier_reset=prefer_earlier_reset_accounts,
                         routing_strategy=routing_strategy,
                         allow_backoff_fallback=False,
+                        prefer_non_kyc=prefer_non_kyc,
                     )
                     if grace_result.account is not None:
-                        if sticky_max_age_seconds is not None:
+                        if allow_sticky_mutation and sticky_max_age_seconds is not None:
                             await self._safe_upsert_sticky_session(
                                 sticky_repo,
                                 sticky_key,
                                 pinned.account_id,
                                 kind=sticky_kind,
+                                tenant_id=sticky_tenant_id,
                             )
                         return grace_result
-                if reallocate_sticky:
-                    await self._safe_delete_sticky_session(sticky_repo, sticky_key, kind=sticky_kind)
+                if allow_sticky_mutation and reallocate_sticky:
+                    await self._safe_delete_sticky_session(
+                        sticky_repo,
+                        sticky_key,
+                        kind=sticky_kind,
+                        tenant_id=sticky_tenant_id,
+                    )
                 elif pinned.status not in _RECOVERABLE_STATUSES:
                     # Permanently down (PAUSED/DEACTIVATED) — let the
                     # fallback be persisted to rebind the mapping.
@@ -1017,22 +1331,171 @@ class LoadBalancer:
                 # fallback so the session sticks to one account during
                 # the outage instead of bouncing across random fallbacks.
             else:
-                await self._safe_delete_sticky_session(sticky_repo, sticky_key, kind=sticky_kind)
+                if allow_sticky_mutation:
+                    await self._safe_delete_sticky_session(
+                        sticky_repo,
+                        sticky_key,
+                        kind=sticky_kind,
+                        tenant_id=sticky_tenant_id,
+                    )
 
         chosen = _select_account_preferring_budget_safe(
             states,
             prefer_earlier_reset=prefer_earlier_reset_accounts,
             routing_strategy=routing_strategy,
             budget_threshold_pct=budget_threshold_pct,
+            prefer_non_kyc=prefer_non_kyc,
         )
-        if persist_fallback and chosen.account is not None and chosen.account.account_id in account_map:
+        if (
+            allow_sticky_mutation
+            and persist_fallback
+            and chosen.account is not None
+            and chosen.account.account_id in account_map
+        ):
             await self._safe_upsert_sticky_session(
                 sticky_repo,
                 sticky_key,
                 chosen.account.account_id,
                 kind=sticky_kind,
+                tenant_id=sticky_tenant_id,
             )
         return chosen
+
+    async def persist_sticky_account(
+        self,
+        *,
+        sticky_key: str,
+        account_id: str,
+        sticky_kind: StickySessionKind,
+        sticky_tenant_id: str = LEGACY_STICKY_TENANT_ID,
+    ) -> None:
+        """Persist a finalized sticky choice after any outer policy fence commits."""
+
+        async with self._repo_factory() as repos:
+            await self._safe_upsert_sticky_session(
+                repos.sticky_sessions,
+                sticky_key,
+                account_id,
+                kind=sticky_kind,
+                tenant_id=sticky_tenant_id,
+            )
+
+    async def lookup_legacy_sticky_account_candidate(
+        self,
+        *,
+        sticky_key: str,
+        sticky_kind: StickySessionKind,
+        sticky_tenant_id: str,
+        legacy_sticky_key: str | None = None,
+        sticky_max_age_seconds: int | None = None,
+    ) -> str | None:
+        """Read a migration-only candidate without trusting it as eligible."""
+
+        if sticky_tenant_id == LEGACY_STICKY_TENANT_ID or sticky_kind not in {
+            StickySessionKind.CODEX_SESSION,
+            StickySessionKind.PROMPT_CACHE,
+        }:
+            return None
+        try:
+            async with self._repo_factory() as repos:
+                return await repos.sticky_sessions.get_adoptable_legacy_account_id(
+                    sticky_key,
+                    kind=sticky_kind,
+                    tenant_id=sticky_tenant_id,
+                    legacy_key=legacy_sticky_key,
+                    max_age_seconds=sticky_max_age_seconds,
+                )
+        except Exception:
+            logger.warning(
+                "Legacy sticky candidate lookup failed; continuing without migration affinity key_hash=%s kind=%s",
+                _hash_identifier(sticky_key),
+                sticky_kind.value,
+                exc_info=True,
+            )
+            return None
+
+    async def adopt_validated_legacy_sticky_account(
+        self,
+        *,
+        sticky_key: str,
+        account_id: str,
+        sticky_kind: StickySessionKind,
+        sticky_tenant_id: str,
+        legacy_sticky_key: str | None = None,
+        sticky_max_age_seconds: int | None = None,
+    ) -> bool:
+        """CAS-copy a caller-validated legacy binding into one empty scoped slot."""
+
+        try:
+            async with self._repo_factory() as repos:
+                adopted = await repos.sticky_sessions.adopt_validated_legacy_binding(
+                    sticky_key,
+                    account_id,
+                    kind=sticky_kind,
+                    tenant_id=sticky_tenant_id,
+                    legacy_key=legacy_sticky_key,
+                    max_age_seconds=sticky_max_age_seconds,
+                )
+            return adopted is not None
+        except Exception:
+            logger.warning(
+                "Legacy sticky adoption failed; selected account will be revalidated without migration affinity "
+                "key_hash=%s account_id=%s kind=%s",
+                _hash_identifier(sticky_key),
+                account_id,
+                sticky_kind.value,
+                exc_info=True,
+            )
+            return False
+
+    @staticmethod
+    async def _sticky_account_conflicts_with_kyc_requirement(
+        *,
+        account_id: str,
+        states: list[AccountState],
+        accounts_repo: AccountsRepository | None,
+        kyc_requirement: KycRequirement,
+    ) -> bool:
+        expected_kyc = kyc_requirement == "required"
+        current_state = next((state for state in states if state.account_id == account_id), None)
+        if current_state is not None:
+            return current_state.kyc_enabled is not expected_kyc
+        if accounts_repo is None:
+            return False
+        current_account = await accounts_repo.get_by_id(account_id)
+        if current_account is None:
+            return False
+        return current_account.kyc_enabled is not expected_kyc
+
+    async def _sticky_mapping_conflicts_with_kyc_requirement(
+        self,
+        *,
+        sticky_key: str,
+        sticky_kind: StickySessionKind,
+        sticky_tenant_id: str,
+        sticky_max_age_seconds: int | None,
+        allow_sticky_mutation: bool,
+        states: list[AccountState],
+        accounts_repo: AccountsRepository,
+        sticky_repo: StickySessionsRepository,
+        kyc_requirement: KycRequirement,
+    ) -> bool:
+        existing, _ = await self._safe_get_sticky_account_id(
+            sticky_repo,
+            sticky_key,
+            kind=sticky_kind,
+            tenant_id=sticky_tenant_id,
+            max_age_seconds=sticky_max_age_seconds,
+            allow_mutation=allow_sticky_mutation,
+        )
+        if existing is None:
+            return False
+        return await self._sticky_account_conflicts_with_kyc_requirement(
+            account_id=existing,
+            states=states,
+            accounts_repo=accounts_repo,
+            kyc_requirement=kyc_requirement,
+        )
 
     async def _safe_get_sticky_account_id(
         self,
@@ -1040,13 +1503,30 @@ class LoadBalancer:
         sticky_key: str,
         *,
         kind: StickySessionKind,
+        tenant_id: str,
         max_age_seconds: int | None,
-    ) -> str | None:
+        allow_mutation: bool = True,
+    ) -> tuple[str | None, bool]:
         try:
-            return await sticky_repo.get_account_id(
-                sticky_key,
-                kind=kind,
-                max_age_seconds=max_age_seconds,
+            if not allow_mutation:
+                return (
+                    await sticky_repo.get_account_id(
+                        sticky_key,
+                        kind=kind,
+                        tenant_id=tenant_id,
+                        max_age_seconds=max_age_seconds,
+                        delete_expired=False,
+                    ),
+                    True,
+                )
+            return (
+                await sticky_repo.get_account_id(
+                    sticky_key,
+                    kind=kind,
+                    tenant_id=tenant_id,
+                    max_age_seconds=max_age_seconds,
+                ),
+                True,
             )
         except Exception:
             logger.warning(
@@ -1055,7 +1535,7 @@ class LoadBalancer:
                 kind.value,
                 exc_info=True,
             )
-            return None
+            return None, False
 
     async def _safe_upsert_sticky_session(
         self,
@@ -1064,9 +1544,10 @@ class LoadBalancer:
         account_id: str,
         *,
         kind: StickySessionKind,
+        tenant_id: str,
     ) -> None:
         try:
-            await sticky_repo.upsert(sticky_key, account_id, kind=kind)
+            await sticky_repo.upsert(sticky_key, account_id, kind=kind, tenant_id=tenant_id)
         except Exception:
             logger.warning(
                 "Sticky session upsert failed; keeping selected account without persistence key_hash=%s "
@@ -1083,9 +1564,10 @@ class LoadBalancer:
         sticky_key: str,
         *,
         kind: StickySessionKind,
+        tenant_id: str,
     ) -> None:
         try:
-            await sticky_repo.delete(sticky_key, kind=kind)
+            await sticky_repo.delete(sticky_key, kind=kind, tenant_id=tenant_id)
         except Exception:
             logger.warning(
                 "Sticky session delete failed; continuing without deleting stale affinity key_hash=%s kind=%s",
@@ -1312,6 +1794,7 @@ def _build_states(
     runtime: dict[str, RuntimeState],
     preferred_group_priorities: dict[str, int] | None = None,
     ignore_five_hour_limit: bool = False,
+    active_load_by_account: dict[str, float] | None = None,
 ) -> tuple[list[AccountState], dict[str, Account]]:
     states: list[AccountState] = []
     account_map: dict[str, Account] = {}
@@ -1325,6 +1808,7 @@ def _build_states(
             group_priority_rank=_account_group_priority_rank(account, preferred_group_priorities),
             primary_drain_score=primary_drain_scores.get(account.id, 0.0),
             ignore_five_hour_limit=ignore_five_hour_limit,
+            active_load_ratio=(active_load_by_account or {}).get(account.id, 0.0),
         )
         states.append(state)
         account_map[account.id] = account
@@ -1340,13 +1824,14 @@ def _state_from_account(
     group_priority_rank: int = 1000000,
     primary_drain_score: float = 0.0,
     ignore_five_hour_limit: bool = False,
+    active_load_ratio: float = 0.0,
 ) -> AccountState:
     primary_used = primary_entry.used_percent if primary_entry else None
     primary_reset = primary_entry.reset_at if primary_entry else None
     primary_window_minutes = primary_entry.window_minutes if primary_entry else None
     effective_secondary_entry = secondary_entry
-    primary_row = _usage_entry_to_window_row(primary_entry) if primary_entry is not None else None
-    secondary_row = _usage_entry_to_window_row(secondary_entry) if secondary_entry is not None else None
+    primary_row = usage_core.usage_window_row(primary_entry) if primary_entry is not None else None
+    secondary_row = usage_core.usage_window_row(secondary_entry) if secondary_entry is not None else None
     # Weekly-only accounts may not emit a dedicated secondary row; treat the
     # weekly primary row as quota-window input for balancer decisions. When
     # both rows exist, prefer the newer weekly snapshot.
@@ -1477,7 +1962,6 @@ def _state_from_account(
             drain_entered_at=runtime.drain_entered_at,
             probe_success_streak=runtime.probe_success_streak,
             drain_primary_threshold_pct=getattr(settings, "drain_primary_threshold_pct", 85.0),
-            drain_secondary_threshold_pct=getattr(settings, "drain_secondary_threshold_pct", 90.0),
             drain_error_window_seconds=getattr(settings, "drain_error_window_seconds", 60.0),
             drain_error_count_threshold=getattr(settings, "drain_error_count_threshold", 2),
             probe_quiet_seconds=getattr(settings, "probe_quiet_seconds", 60.0),
@@ -1517,6 +2001,8 @@ def _state_from_account(
         health_tier=new_tier,
         primary_drain_score=0.0 if ignore_five_hour_limit else primary_drain_score,
         primary_drain_priority_enabled=bool(getattr(account, "primary_drain_priority_enabled", False)),
+        kyc_enabled=bool(getattr(account, "kyc_enabled", False)),
+        active_load_ratio=max(0.0, float(active_load_ratio)),
     )
 
 
@@ -1622,24 +2108,44 @@ def _normalize_group_priorities(group_priorities: dict[str, int] | None) -> dict
     return normalized
 
 
-def _account_group_names(account: Account) -> set[str]:
-    memberships = account.__dict__.get("group_memberships", [])
-    groups = {
-        membership.group_name.strip().lower()
-        for membership in memberships
-        if getattr(membership, "group_name", None) and membership.group_name.strip()
-    }
-    groups.update(account_builtin_group_names(account))
-    return groups
-
-
 def _filter_accounts_for_allowed_groups(
     accounts: list[Account],
     allowed_groups: frozenset[str] | None,
 ) -> list[Account]:
     if not allowed_groups:
         return accounts
-    return [account for account in accounts if _account_group_names(account) & allowed_groups]
+    return [account for account in accounts if account_group_names(account) & allowed_groups]
+
+
+def _effective_kyc_requirement(
+    requirement: KycRequirement,
+    *,
+    legacy_kyc_only: bool | None,
+    legacy_enforcement_enabled: bool,
+) -> KycRequirement:
+    if requirement not in {"any", "required", "forbidden"}:
+        raise ValueError(f"Unsupported KYC requirement: {requirement!r}")
+    if requirement != "any" or not legacy_enforcement_enabled or legacy_kyc_only is None:
+        return requirement
+    return "required" if legacy_kyc_only else "forbidden"
+
+
+def _filter_accounts_for_kyc_requirement(
+    accounts: list[Account],
+    requirement: KycRequirement,
+) -> list[Account]:
+    if requirement == "any":
+        return accounts
+    expected = requirement == "required"
+    return [account for account in accounts if bool(getattr(account, "kyc_enabled", False)) is expected]
+
+
+def _kyc_requirement_error_message(requirement: KycRequirement) -> str:
+    if requirement == "required":
+        return "No eligible KYC accounts are available"
+    if requirement == "forbidden":
+        return "No eligible non-KYC accounts are available"
+    return "No available accounts"
 
 
 def _account_group_priority_rank(account: Account, preferred_group_priorities: dict[str, int] | None) -> int:
@@ -1647,7 +2153,7 @@ def _account_group_priority_rank(account: Account, preferred_group_priorities: d
         return 1000000
     matches = [
         preferred_group_priorities[group]
-        for group in _account_group_names(account)
+        for group in account_group_names(account)
         if group in preferred_group_priorities
     ]
     return min(matches) if matches else 1000000
@@ -1688,29 +2194,14 @@ def _accounts_have_explicit_provider_support(accounts: list[Account], model: str
 def _account_supports_model(account: Account, model: str) -> bool | None:
     if account.provider_kind != ACCOUNT_PROVIDER_API_KEY:
         return None
-    supported_models = _supported_models_for_account(account)
+    supported_models = _supported_models_for_account(account, logger=logger)
     if supported_models is None:
         return None
     return model in supported_models
 
 
-def _supported_models_for_account(account: Account) -> set[str] | None:
-    raw = account.supported_models_json
-    if not raw:
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning("Invalid supported_models_json for account_id=%s", account.id)
-        return None
-    if not isinstance(payload, list):
-        return None
-    supported = {item.strip() for item in payload if isinstance(item, str) and item.strip()}
-    return supported or set()
-
-
 def _gated_limit_name_for_model(model: str | None) -> str | None:
-    return get_additional_quota_key_for_model_id(model)
+    return get_additional_quota_key_for_model(model)
 
 
 def _mapped_model_has_registry_entry(model: str | None) -> bool:
@@ -1729,24 +2220,8 @@ def _mapped_model_has_registry_entry(model: str | None) -> bool:
     return model.strip().lower() in model_plans
 
 
-def _usage_entry_to_window_row(entry: UsageHistory) -> UsageWindowRow:
-    return UsageWindowRow(
-        account_id=entry.account_id,
-        used_percent=entry.used_percent,
-        reset_at=entry.reset_at,
-        window_minutes=entry.window_minutes,
-        recorded_at=entry.recorded_at,
-    )
-
-
 def _clone_account(account: Account) -> Account:
-    data = {column.name: getattr(account, column.name) for column in Account.__table__.columns}
-    clone = Account(**data)
-    clone.group_memberships = [
-        AccountGroupMembership(account_id=membership.account_id, group_name=membership.group_name)
-        for membership in account.__dict__.get("group_memberships", [])
-    ]
-    return clone
+    return _clone_account_snapshot(account)
 
 
 def _clone_usage_history(entry: UsageHistory) -> UsageHistory:
@@ -1871,11 +2346,8 @@ def _additional_usage_is_exhausted(entry: AdditionalUsageHistory) -> bool:
     return float(entry.used_percent) >= 100.0
 
 
-def _state_above_budget_threshold(state: AccountState, budget_threshold_pct: float) -> bool:
-    return any(
-        used_percent is not None and used_percent > budget_threshold_pct
-        for used_percent in (state.used_percent, state.secondary_used_percent)
-    )
+def _state_above_primary_budget_threshold(state: AccountState, budget_threshold_pct: float) -> bool:
+    return state.used_percent is not None and state.used_percent > budget_threshold_pct
 
 
 def _select_account_preferring_budget_safe(
@@ -1886,19 +2358,32 @@ def _select_account_preferring_budget_safe(
     budget_threshold_pct: float,
     allow_backoff_fallback: bool = True,
     deterministic_probe: bool = False,
+    claimed_probe_account_id: str | None = None,
+    prefer_non_kyc: bool = False,
 ) -> SelectionResult:
     state_list = list(states)
-    if any(state.primary_drain_priority_enabled for state in state_list):
+    if claimed_probe_account_id is not None:
         return select_account(
             state_list,
             prefer_earlier_reset=prefer_earlier_reset,
             routing_strategy=routing_strategy,
             allow_backoff_fallback=allow_backoff_fallback,
             deterministic_probe=deterministic_probe,
+            claimed_probe_account_id=claimed_probe_account_id,
+            prefer_non_kyc=prefer_non_kyc,
+        )
+    if routing_strategy != "least_loaded" and any(state.primary_drain_priority_enabled for state in state_list):
+        return select_account(
+            state_list,
+            prefer_earlier_reset=prefer_earlier_reset,
+            routing_strategy=routing_strategy,
+            allow_backoff_fallback=allow_backoff_fallback,
+            deterministic_probe=deterministic_probe,
+            prefer_non_kyc=prefer_non_kyc,
         )
     if routing_strategy != "primary_drain":
         preferred_states = [
-            state for state in state_list if not _state_above_budget_threshold(state, budget_threshold_pct)
+            state for state in state_list if not _state_above_primary_budget_threshold(state, budget_threshold_pct)
         ]
         if preferred_states and len(preferred_states) != len(state_list):
             preferred = select_account(
@@ -1907,6 +2392,7 @@ def _select_account_preferring_budget_safe(
                 routing_strategy=routing_strategy,
                 allow_backoff_fallback=allow_backoff_fallback,
                 deterministic_probe=deterministic_probe,
+                prefer_non_kyc=prefer_non_kyc,
             )
             if preferred.account is not None:
                 return preferred
@@ -1916,6 +2402,7 @@ def _select_account_preferring_budget_safe(
         routing_strategy=routing_strategy,
         allow_backoff_fallback=allow_backoff_fallback,
         deterministic_probe=deterministic_probe,
+        prefer_non_kyc=prefer_non_kyc,
     )
 
 

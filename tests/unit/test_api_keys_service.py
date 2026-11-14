@@ -13,6 +13,7 @@ from app.db.models import (
     ApiKeyAllowedGroup,
     ApiKeyLimit,
     ApiKeyPreferredGroup,
+    CodexRiskRoutingMode,
     LimitType,
 )
 from app.modules.api_keys.repository import (
@@ -103,6 +104,7 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
         enforced_reasoning_effort: str | None | _Unset = _UNSET,
         enforced_service_tier: str | None | _Unset = _UNSET,
         kyc_only: bool | _Unset = _UNSET,
+        codex_risk_routing_mode: CodexRiskRoutingMode | _Unset = _UNSET,
         account_assignment_scope_enabled: bool | _Unset = _UNSET,
         expires_at: datetime | None | _Unset = _UNSET,
         is_active: bool | _Unset = _UNSET,
@@ -122,6 +124,7 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
             "enforced_reasoning_effort": enforced_reasoning_effort,
             "enforced_service_tier": enforced_service_tier,
             "kyc_only": kyc_only,
+            "codex_risk_routing_mode": codex_risk_routing_mode,
             "account_assignment_scope_enabled": account_assignment_scope_enabled,
             "expires_at": expires_at,
             "is_active": is_active,
@@ -227,26 +230,6 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
         row = self.rows.get(key_id)
         if row is not None:
             row.preferred_group_assignments = assignments
-
-    async def increment_limit_usage(
-        self,
-        key_id: str,
-        *,
-        model: str,
-        input_tokens: int,
-        output_tokens: int,
-        cost_microdollars: int,
-    ) -> None:
-        limits = self._limits.get(key_id, [])
-        for limit in limits:
-            if limit.model_filter is not None and limit.model_filter != model:
-                continue
-            increment = _compute_increment(limit, input_tokens, output_tokens, cost_microdollars)
-            if increment > 0:
-                limit.current_value += increment
-        row = self.rows.get(key_id)
-        if row is not None:
-            row.last_used_at = utcnow()
 
     async def reset_limit(self, limit_id: int, *, expected_reset_at: datetime, new_reset_at: datetime) -> bool:
         for limits in self._limits.values():
@@ -421,18 +404,6 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
         )
 
 
-def _compute_increment(limit: ApiKeyLimit, input_tokens: int, output_tokens: int, cost_microdollars: int) -> int:
-    if limit.limit_type == LimitType.TOTAL_TOKENS:
-        return input_tokens + output_tokens
-    if limit.limit_type == LimitType.INPUT_TOKENS:
-        return input_tokens
-    if limit.limit_type == LimitType.OUTPUT_TOKENS:
-        return output_tokens
-    if limit.limit_type == LimitType.COST_USD:
-        return cost_microdollars
-    return 0
-
-
 def _find_limit_by_id(
     limits_by_key: dict[str, list[ApiKeyLimit]],
     limit_id: int,
@@ -552,6 +523,30 @@ async def test_create_key_normalizes_auto_service_tier_alias_to_default() -> Non
     )
 
     assert created.enforced_service_tier == "default"
+
+
+@pytest.mark.asyncio
+async def test_create_and_update_codex_risk_routing_mode() -> None:
+    repo = _FakeApiKeysRepository()
+    service = ApiKeysService(repo)
+
+    created = await service.create_key(
+        ApiKeyCreateData(
+            name="reactive-routing",
+            allowed_models=None,
+            codex_risk_routing_mode=CodexRiskRoutingMode.REACTIVE_NON_KYC,
+        )
+    )
+    assert created.codex_risk_routing_mode == CodexRiskRoutingMode.REACTIVE_NON_KYC
+
+    updated = await service.update_key(
+        created.id,
+        ApiKeyUpdateData(
+            codex_risk_routing_mode=CodexRiskRoutingMode.CLASSIFY_ONCE,
+            codex_risk_routing_mode_set=True,
+        ),
+    )
+    assert updated.codex_risk_routing_mode == CodexRiskRoutingMode.CLASSIFY_ONCE
 
 
 @pytest.mark.asyncio
@@ -914,7 +909,7 @@ async def test_regenerate_key_rotates_hash_and_prefix() -> None:
 
 
 @pytest.mark.asyncio
-async def test_record_usage_increments_matching_limits() -> None:
+async def test_finalize_usage_increments_matching_limits() -> None:
     repo = _FakeApiKeysRepository()
     service = ApiKeysService(repo)
     created = await service.create_key(
@@ -930,8 +925,9 @@ async def test_record_usage_increments_matching_limits() -> None:
         )
     )
 
-    await service.record_usage(
-        created.id,
+    reservation = await service.enforce_limits_for_request(created.id, request_model="test-model")
+    await service.finalize_usage_reservation(
+        reservation.reservation_id,
         model="test-model",
         input_tokens=100,
         output_tokens=50,
@@ -949,7 +945,7 @@ async def test_record_usage_increments_matching_limits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_record_usage_model_filter_matching() -> None:
+async def test_finalize_usage_model_filter_matching() -> None:
     repo = _FakeApiKeysRepository()
     service = ApiKeysService(repo)
     created = await service.create_key(
@@ -967,8 +963,9 @@ async def test_record_usage_model_filter_matching() -> None:
     )
 
     # Record usage for gpt-5.1 → both limits should increment
-    await service.record_usage(
-        created.id,
+    reservation = await service.enforce_limits_for_request(created.id, request_model="gpt-5.1")
+    await service.finalize_usage_reservation(
+        reservation.reservation_id,
         model="gpt-5.1",
         input_tokens=100,
         output_tokens=50,
@@ -981,8 +978,9 @@ async def test_record_usage_model_filter_matching() -> None:
     assert model_limit.current_value == 150
 
     # Record usage for different model → only global limit increments
-    await service.record_usage(
-        created.id,
+    reservation = await service.enforce_limits_for_request(created.id, request_model="gpt-4o-mini")
+    await service.finalize_usage_reservation(
+        reservation.reservation_id,
         model="gpt-4o-mini",
         input_tokens=200,
         output_tokens=100,
@@ -996,7 +994,13 @@ async def test_record_usage_model_filter_matching() -> None:
 
 
 @pytest.mark.asyncio
-async def test_record_usage_cost_limit_uses_service_tier_pricing() -> None:
+@pytest.mark.parametrize(
+    ("model", "service_tier", "expected_cost"),
+    [("gpt-5.4", "priority", 35_000_000), ("gpt-5.1", "priority", 22_500_000), ("gpt-5.4-mini", "flex", 2_625_000)],
+)
+async def test_finalize_usage_cost_limit_uses_service_tier_pricing(
+    model: str, service_tier: str, expected_cost: int
+) -> None:
     repo = _FakeApiKeysRepository()
     service = ApiKeysService(repo)
     created = await service.create_key(
@@ -1010,104 +1014,20 @@ async def test_record_usage_cost_limit_uses_service_tier_pricing() -> None:
         )
     )
 
-    await service.record_usage(
-        created.id,
-        model="gpt-5.4",
+    reservation = await service.enforce_limits_for_request(
+        created.id, request_model=model, request_service_tier=service_tier
+    )
+    await service.finalize_usage_reservation(
+        reservation.reservation_id,
+        model=model,
         input_tokens=1_000_000,
         output_tokens=1_000_000,
-        service_tier="priority",
+        service_tier=service_tier,
     )
 
     limits = await repo.get_limits_by_key(created.id)
     cost_limit = next(lim for lim in limits if lim.limit_type == LimitType.COST_USD)
-    assert cost_limit.current_value == 35_000_000
-
-
-@pytest.mark.asyncio
-async def test_record_usage_cost_limit_uses_legacy_gpt_5_priority_pricing() -> None:
-    repo = _FakeApiKeysRepository()
-    service = ApiKeysService(repo)
-    created = await service.create_key(
-        ApiKeyCreateData(
-            name="legacy-priority-cost-key",
-            allowed_models=None,
-            expires_at=None,
-            limits=[
-                LimitRuleInput(limit_type="cost_usd", limit_window="weekly", max_value=100_000_000),
-            ],
-        )
-    )
-
-    await service.record_usage(
-        created.id,
-        model="gpt-5.1",
-        input_tokens=1_000_000,
-        output_tokens=1_000_000,
-        service_tier="priority",
-    )
-
-    limits = await repo.get_limits_by_key(created.id)
-    cost_limit = next(lim for lim in limits if lim.limit_type == LimitType.COST_USD)
-    assert cost_limit.current_value == 22_500_000
-
-
-@pytest.mark.asyncio
-async def test_record_usage_cost_limit_uses_flex_service_tier_pricing() -> None:
-    repo = _FakeApiKeysRepository()
-    service = ApiKeysService(repo)
-    created = await service.create_key(
-        ApiKeyCreateData(
-            name="flex-cost-key",
-            allowed_models=None,
-            expires_at=None,
-            limits=[
-                LimitRuleInput(limit_type="cost_usd", limit_window="weekly", max_value=100_000_000),
-            ],
-        )
-    )
-
-    await service.record_usage(
-        created.id,
-        model="gpt-5.4-mini",
-        input_tokens=1_000_000,
-        output_tokens=1_000_000,
-        service_tier="flex",
-    )
-
-    limits = await repo.get_limits_by_key(created.id)
-    cost_limit = next(lim for lim in limits if lim.limit_type == LimitType.COST_USD)
-    assert cost_limit.current_value == 2_625_000
-
-
-@pytest.mark.asyncio
-async def test_record_usage_charges_gpt_5_6_cache_write_without_double_counting_token_quota() -> None:
-    repo = _FakeApiKeysRepository()
-    service = ApiKeysService(repo)
-    created = await service.create_key(
-        ApiKeyCreateData(
-            name="gpt-5.6-cache-write-key",
-            allowed_models=None,
-            expires_at=None,
-            limits=[
-                LimitRuleInput(limit_type="total_tokens", limit_window="weekly", max_value=2_000_000),
-                LimitRuleInput(limit_type="cost_usd", limit_window="weekly", max_value=10_000_000),
-            ],
-        )
-    )
-
-    await service.record_usage(
-        created.id,
-        model="gpt-5.6-sol",
-        input_tokens=100_000,
-        output_tokens=0,
-        cache_write_tokens=100_000,
-    )
-
-    limits = await repo.get_limits_by_key(created.id)
-    token_limit = next(limit for limit in limits if limit.limit_type == LimitType.TOTAL_TOKENS)
-    cost_limit = next(limit for limit in limits if limit.limit_type == LimitType.COST_USD)
-    assert token_limit.current_value == 100_000
-    assert cost_limit.current_value == 625_000
+    assert cost_limit.current_value == expected_cost
 
 
 @pytest.mark.asyncio

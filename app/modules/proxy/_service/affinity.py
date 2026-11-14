@@ -12,6 +12,7 @@ from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
 from app.db.models import StickySessionKind
 from app.modules.api_keys.service import ApiKeyData
+from app.modules.codex_sessions.identity import CodexSessionIdentity, resolve_tenant_scope
 from app.modules.proxy._service.support import _AffinityPolicy, _HTTPBridgeSession
 
 
@@ -125,6 +126,19 @@ def _required_prompt_cache_wire_api(
     return "responses" if payload.uses_prompt_cache_controls() else None
 
 
+def _tenant_id_for_affinity(settings: Settings, api_key: ApiKeyData | None) -> str | None:
+    if not bool(getattr(settings, "codex_session_risk_routing_enabled", False)):
+        return None
+    return resolve_tenant_scope(
+        api_key_id=api_key.id if api_key is not None else None,
+        anonymous_scope=(
+            None
+            if api_key is not None
+            else getattr(settings, "codex_session_anonymous_tenant_scope", "deployment-local")
+        ),
+    ).key
+
+
 def _sticky_key_for_responses_request(
     payload: ResponsesRequest,
     headers: Mapping[str, str],
@@ -135,14 +149,33 @@ def _sticky_key_for_responses_request(
     sticky_threads_enabled: bool,
     settings: Settings,
     api_key: ApiKeyData | None = None,
+    session_identity: CodexSessionIdentity | None = None,
+    session_policy_id: str | None = None,
+    turn_risk_verdict: str | None = None,
+    session_routing_class: str | None = None,
 ) -> _AffinityPolicy:
     required_wire_api = _required_prompt_cache_wire_api(payload)
+    tenant_id = _tenant_id_for_affinity(settings, api_key)
     cache_key, cache_key_source = _resolve_prompt_cache_key(
         payload,
         openai_cache_affinity=openai_cache_affinity,
         api_key=api_key,
         settings=settings,
     )
+    if codex_session_affinity and session_identity is not None:
+        if session_policy_id is None:
+            raise ValueError("session_policy_id is required with canonical Codex session identity")
+        return _AffinityPolicy(
+            key=session_identity.affinity_key,
+            transport_key=session_identity.transport_affinity_key,
+            kind=StickySessionKind.CODEX_SESSION,
+            required_upstream_wire_api=required_wire_api,
+            tenant_id=session_identity.tenant_scope.key,
+            session_policy_id=session_policy_id,
+            turn_risk_verdict=turn_risk_verdict,
+            session_routing_class=session_routing_class,
+            legacy_sticky_key=_legacy_codex_sticky_key(headers, session_identity),
+        )
     turn_state_key = _sticky_key_from_turn_state_header(headers)
     explicit_cache_affinity_precedes_turn_state = (
         not codex_session_affinity and openai_cache_affinity and cache_key_source == "payload"
@@ -152,6 +185,7 @@ def _sticky_key_for_responses_request(
             key=turn_state_key,
             kind=StickySessionKind.CODEX_SESSION,
             required_upstream_wire_api=required_wire_api,
+            tenant_id=tenant_id,
         )
     if codex_session_affinity:
         session_key = _sticky_key_from_session_header(headers)
@@ -160,6 +194,7 @@ def _sticky_key_for_responses_request(
                 key=session_key,
                 kind=StickySessionKind.CODEX_SESSION,
                 required_upstream_wire_api=required_wire_api,
+                tenant_id=tenant_id,
             )
     if openai_cache_affinity:
         return _AffinityPolicy(
@@ -167,6 +202,7 @@ def _sticky_key_for_responses_request(
             kind=StickySessionKind.PROMPT_CACHE,
             max_age_seconds=openai_cache_affinity_max_age_seconds,
             required_upstream_wire_api=required_wire_api,
+            tenant_id=tenant_id,
         )
     if sticky_threads_enabled:
         return _AffinityPolicy(
@@ -174,8 +210,9 @@ def _sticky_key_for_responses_request(
             kind=StickySessionKind.STICKY_THREAD,
             reallocate_sticky=True,
             required_upstream_wire_api=required_wire_api,
+            tenant_id=tenant_id,
         )
-    return _AffinityPolicy(required_upstream_wire_api=required_wire_api)
+    return _AffinityPolicy(required_upstream_wire_api=required_wire_api, tenant_id=tenant_id)
 
 
 def _sticky_key_for_compact_request(
@@ -188,14 +225,33 @@ def _sticky_key_for_compact_request(
     sticky_threads_enabled: bool,
     settings: Settings,
     api_key: ApiKeyData | None = None,
+    session_identity: CodexSessionIdentity | None = None,
+    session_policy_id: str | None = None,
+    turn_risk_verdict: str | None = None,
+    session_routing_class: str | None = None,
 ) -> _AffinityPolicy:
     required_wire_api = _required_prompt_cache_wire_api(payload)
+    tenant_id = _tenant_id_for_affinity(settings, api_key)
     cache_key, _ = _resolve_prompt_cache_key(
         payload,
         openai_cache_affinity=openai_cache_affinity,
         api_key=api_key,
         settings=settings,
     )
+    if codex_session_affinity and session_identity is not None:
+        if session_policy_id is None:
+            raise ValueError("session_policy_id is required with canonical Codex session identity")
+        return _AffinityPolicy(
+            key=session_identity.affinity_key,
+            transport_key=session_identity.transport_affinity_key,
+            kind=StickySessionKind.CODEX_SESSION,
+            required_upstream_wire_api=required_wire_api,
+            tenant_id=session_identity.tenant_scope.key,
+            session_policy_id=session_policy_id,
+            turn_risk_verdict=turn_risk_verdict,
+            session_routing_class=session_routing_class,
+            legacy_sticky_key=_legacy_codex_sticky_key(headers, session_identity),
+        )
     if codex_session_affinity:
         session_key = _sticky_key_from_session_header(headers)
         if session_key:
@@ -203,6 +259,7 @@ def _sticky_key_for_compact_request(
                 key=session_key,
                 kind=StickySessionKind.CODEX_SESSION,
                 required_upstream_wire_api=required_wire_api,
+                tenant_id=tenant_id,
             )
     if openai_cache_affinity:
         return _AffinityPolicy(
@@ -210,6 +267,7 @@ def _sticky_key_for_compact_request(
             kind=StickySessionKind.PROMPT_CACHE,
             max_age_seconds=openai_cache_affinity_max_age_seconds,
             required_upstream_wire_api=required_wire_api,
+            tenant_id=tenant_id,
         )
     if sticky_threads_enabled:
         return _AffinityPolicy(
@@ -217,8 +275,9 @@ def _sticky_key_for_compact_request(
             kind=StickySessionKind.STICKY_THREAD,
             reallocate_sticky=True,
             required_upstream_wire_api=required_wire_api,
+            tenant_id=tenant_id,
         )
-    return _AffinityPolicy(required_upstream_wire_api=required_wire_api)
+    return _AffinityPolicy(required_upstream_wire_api=required_wire_api, tenant_id=tenant_id)
 
 
 def _extract_first_user_input(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
@@ -247,7 +306,7 @@ def _extract_first_user_input(payload: ResponsesRequest | ResponsesCompactReques
 
 def _sticky_key_from_session_header(headers: Mapping[str, str]) -> str | None:
     normalized = {key.lower(): value for key, value in headers.items()}
-    for key in ("session_id", "x-codex-session-id", "x-codex-conversation-id"):
+    for key in ("session-id", "session_id", "x-codex-session-id", "x-codex-conversation-id"):
         value = normalized.get(key)
         if not isinstance(value, str):
             continue
@@ -266,6 +325,19 @@ def _sticky_key_from_turn_state_header(headers: Mapping[str, str]) -> str | None
     return stripped or None
 
 
+def _legacy_codex_sticky_key(
+    headers: Mapping[str, str],
+    session_identity: CodexSessionIdentity,
+) -> str:
+    """Recover the key shape used before tenant-hashed canonical affinity."""
+
+    turn_state = _sticky_key_from_turn_state_header(headers)
+    if turn_state is not None:
+        return turn_state
+    session_key = _sticky_key_from_session_header(headers)
+    return session_key if session_key is not None else str(session_identity.root_session_id)
+
+
 def _owner_lookup_session_id_from_headers(headers: Mapping[str, str]) -> str | None:
     turn_state = _sticky_key_from_turn_state_header(headers)
     if turn_state is not None:
@@ -278,18 +350,25 @@ def _response_create_client_metadata(
     *,
     headers: Mapping[str, str],
 ) -> Mapping[str, JsonValue] | None:
-    raw_value = payload.get("client_metadata")
-    client_metadata: dict[str, JsonValue] = {}
-    if is_json_mapping(raw_value):
-        for key, value in raw_value.items():
-            if isinstance(key, str):
-                client_metadata[key] = value
+    client_metadata = dict(_response_create_payload_client_metadata(payload) or {})
 
     normalized_headers = {key.lower(): value for key, value in headers.items()}
     turn_metadata = normalized_headers.get("x-codex-turn-metadata")
     if isinstance(turn_metadata, str) and turn_metadata.strip():
         client_metadata.setdefault("x-codex-turn-metadata", turn_metadata)
 
+    return client_metadata or None
+
+
+def _response_create_payload_client_metadata(
+    payload: Mapping[str, JsonValue],
+) -> Mapping[str, JsonValue] | None:
+    raw_value = payload.get("client_metadata")
+    client_metadata: dict[str, JsonValue] = {}
+    if is_json_mapping(raw_value):
+        for key, value in raw_value.items():
+            if isinstance(key, str):
+                client_metadata[key] = value
     return client_metadata or None
 
 

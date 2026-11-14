@@ -199,6 +199,13 @@ def _log_http_bridge_event(
     cache_key_family: str | None = None,
     model_class: str | None = None,
     owner_check_applied: bool | None = None,
+    request_id: str | None = None,
+    session_id: str | None = None,
+    upstream_error_category: str | None = None,
+    upstream_error_code: str | None = None,
+    upstream_error_type: str | None = None,
+    upstream_error_fingerprint: str | None = None,
+    upstream_error_message_length: int | None = None,
 ) -> None:
     level = logging.INFO
     if event in {
@@ -217,15 +224,19 @@ def _log_http_bridge_event(
         "context_overflow_rollover",
         "busy_recreate_deferred",
         "busy_recreate_parallel",
+        "durable_anchor_skipped_new_transport_full_resend",
         "pressure_evict_parallel_prompt_cache",
         "evict_upstream_disconnected",
+        "stream_failure",
     }:
         level = logging.WARNING
     logger.log(
         level,
         "http_bridge_event event=%s bridge_kind=%s bridge_key=%s account_id=%s"
         " model=%s pending=%s detail=%s cache_key_family=%s model_class=%s"
-        " key_strength=%s owner_check_applied=%s",
+        " key_strength=%s owner_check_applied=%s request_id=%s session_id=%s"
+        " upstream_error_category=%s upstream_error_code=%s upstream_error_type=%s"
+        " upstream_error_fingerprint=%s upstream_error_message_length=%s",
         event,
         key.affinity_kind,
         _hash_identifier(key.affinity_key),
@@ -237,6 +248,13 @@ def _log_http_bridge_event(
         model_class,
         _http_bridge_key_strength(key),
         owner_check_applied,
+        request_id,
+        session_id,
+        upstream_error_category,
+        upstream_error_code,
+        upstream_error_type,
+        upstream_error_fingerprint,
+        upstream_error_message_length,
     )
 
 
@@ -389,6 +407,48 @@ def _elapsed_ms(start: float | None, end: float | None) -> int | None:
     if start is None or end is None:
         return None
     return int((end - start) * 1000)
+
+
+def _log_http_bridge_stream_failure(
+    session: _HTTPBridgeSession,
+    request_state: _WebSocketRequestState,
+    *,
+    error_code: str,
+) -> None:
+    now = time.monotonic()
+    sent_at = request_state.http_bridge_send_started_at or request_state.http_bridge_send_completed_at
+    first_event_at = request_state.http_bridge_upstream_first_event_at
+    phase = (
+        "response_started"
+        if request_state.response_id is not None
+        else "events_without_response"
+        if first_event_at is not None
+        else "awaiting_first_event"
+        if sent_at is not None
+        else "before_send"
+    )
+    anchor = (
+        "proxy"
+        if request_state.proxy_injected_previous_response_id
+        else "client"
+        if request_state.previous_response_id is not None
+        else "none"
+    )
+    _log_http_bridge_event(
+        "stream_failure",
+        session.key,
+        account_id=session.account.id,
+        model=session.request_model,
+        pending_count=len(session.pending_requests),
+        request_id=_hash_identifier(request_state.request_id),
+        upstream_error_code=error_code,
+        detail=(
+            f"phase={phase}, anchor={anchor}, reconnect_count={session.upstream_reconnect_count}, "
+            f"send_age_ms={_elapsed_ms(sent_at, now)}, "
+            f"first_event_ms={_elapsed_ms(sent_at, first_event_at)}, "
+            f"last_event_age_ms={_elapsed_ms(session.upstream_control.last_received_at, now)}"
+        ),
+    )
 
 
 def _record_http_bridge_upstream_event(

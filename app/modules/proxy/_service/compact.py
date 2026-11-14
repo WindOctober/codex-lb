@@ -22,6 +22,7 @@ from app.core.crypto import TokenEncryptor
 from app.core.errors import openai_error
 from app.core.openai.models import CompactResponsePayload
 from app.core.openai.requests import ResponsesCompactRequest
+from app.core.types import JsonValue
 from app.core.utils.request_id import ensure_request_id, get_request_id
 from app.core.utils.retry import backoff_seconds
 from app.db.models import Account, DashboardSettings, StickySessionKind
@@ -45,6 +46,7 @@ from app.modules.proxy._service.service_tier import (
     _service_tier_from_compact_payload,
     _service_tier_from_response,
 )
+from app.modules.proxy._service.session_routing import _CodexSessionRoute
 from app.modules.proxy._service.support import (
     _MAX_TRANSIENT_SAME_ACCOUNT_RETRIES,
     _REQUEST_TRANSPORT_HTTP,
@@ -77,6 +79,31 @@ class _CompactRuntimeService(Protocol):
     _encryptor: TokenEncryptor
     _load_balancer: LoadBalancer
     _proxy_cleanup_tasks: set[asyncio.Task[None]]
+
+    async def _resolve_codex_session_route(
+        self,
+        payload: ResponsesCompactRequest,
+        headers: Mapping[str, str],
+        *,
+        codex_session_affinity: bool,
+        api_key: ApiKeyData | None,
+        request_deadline_at: float,
+        classify_new_user_turn: bool,
+        client_metadata: Mapping[str, JsonValue] | None = None,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _begin_codex_session_inference(
+        self,
+        route: _CodexSessionRoute | None,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _complete_codex_session_inference(
+        self,
+        *,
+        thread_activity_id: str | None,
+        turn_identity_key: str | None,
+        activity_generation: int | None,
+    ) -> None: ...
 
     def _proxy_runtime_settings(self) -> Settings: ...
 
@@ -222,6 +249,14 @@ class _CompactRuntimeMixin:
             _raise_proxy_budget_exhausted()
         prefer_earlier_reset = settings.prefer_earlier_reset_accounts
         had_prompt_cache_key = _prompt_cache_key_from_request_model(payload) is not None
+        session_route = await self._resolve_codex_session_route(
+            payload,
+            headers,
+            codex_session_affinity=codex_session_affinity,
+            api_key=api_key,
+            request_deadline_at=deadline,
+            classify_new_user_turn=False,
+        )
         affinity = _sticky_key_for_compact_request(
             payload,
             headers,
@@ -231,6 +266,14 @@ class _CompactRuntimeMixin:
             sticky_threads_enabled=settings.sticky_threads_enabled,
             api_key=api_key,
             settings=base_settings,
+            session_identity=session_route.identity if session_route is not None else None,
+            session_policy_id=session_route.session_policy_id if session_route is not None else None,
+            turn_risk_verdict=(
+                session_route.turn_risk_verdict.value
+                if session_route is not None and session_route.turn_risk_verdict is not None
+                else None
+            ),
+            session_routing_class=(session_route.routing_class.value if session_route is not None else None),
         )
         sticky_key_source = "none"
         if affinity.kind == StickySessionKind.CODEX_SESSION:
@@ -250,6 +293,7 @@ class _CompactRuntimeMixin:
         if reservation_ownership is not None:
             reservation_ownership.transferred = True
         try:
+            session_route = await self._begin_codex_session_inference(session_route)
 
             async def _call_compact(
                 target: Account,
@@ -302,6 +346,7 @@ class _CompactRuntimeMixin:
                     api_key=api_key,
                     sticky_key=affinity.key,
                     sticky_kind=affinity.kind,
+                    legacy_sticky_key=affinity.legacy_sticky_key,
                     reallocate_sticky=affinity.reallocate_sticky,
                     sticky_max_age_seconds=affinity.max_age_seconds,
                     prefer_earlier_reset_accounts=prefer_earlier_reset,
@@ -309,6 +354,9 @@ class _CompactRuntimeMixin:
                     model=payload.model,
                     exclude_account_ids=excluded_account_ids,
                     required_upstream_wire_api=affinity.required_upstream_wire_api,
+                    sticky_tenant_id=affinity.tenant_id,
+                    codex_session_policy_id=affinity.session_policy_id,
+                    codex_turn_risk_verdict=affinity.turn_risk_verdict,
                 )
                 account = selection.account
                 if not account:
@@ -470,6 +518,11 @@ class _CompactRuntimeMixin:
             log_error_message = log_error_message or (error.message if error else None)
             raise
         finally:
+            await self._complete_codex_session_inference(
+                thread_activity_id=(session_route.thread_activity_id if session_route is not None else None),
+                turn_identity_key=(session_route.identity.turn_alias_key if session_route is not None else None),
+                activity_generation=(session_route.thread_activity_generation if session_route is not None else None),
+            )
             await self._settle_compact_api_key_usage(
                 api_key=api_key,
                 api_key_reservation=api_key_reservation,

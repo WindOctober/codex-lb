@@ -4,7 +4,9 @@ import asyncio
 import logging
 import time
 from collections import deque
-from typing import Protocol
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Protocol, TypeVar
 
 import anyio
 
@@ -19,7 +21,7 @@ from app.core.metrics.prometheus import (
     bridge_instance_mismatch_total,
 )
 from app.core.utils.time import to_utc_naive, utcnow
-from app.db.models import StickySessionKind
+from app.db.models import LEGACY_STICKY_TENANT_ID, StickySessionKind
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._service.affinity import _extract_model_class, _headers_with_turn_state
 from app.modules.proxy._service.http_bridge.keys import (
@@ -45,6 +47,7 @@ from app.modules.proxy._service.support import (
     _WebSocketRequestState,
 )
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeSessionCoordinator
+from app.modules.proxy.repo_bundle import ProxyRepoFactory
 from app.modules.proxy.ring_membership import RING_STALE_THRESHOLD_SECONDS
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -53,6 +56,17 @@ _HTTP_BRIDGE_SHUTDOWN_CLOSE_TIMEOUT_SECONDS = 5.0
 _HTTP_BRIDGE_SHUTDOWN_MARK_DRAINING_TIMEOUT_SECONDS = 1.0
 _HTTP_BRIDGE_CLOSE_RECEIVE_OBSERVATION_TIMEOUT_SECONDS = 1.0
 _HTTP_BRIDGE_RECONCILER_UPSTREAM_CLOSE_TIMEOUT_SECONDS = 1.0
+_RepairResultT = TypeVar("_RepairResultT")
+
+
+class CodexSessionContinuityBusyError(RuntimeError):
+    """Raised when an operator attempts to retire continuity during active work."""
+
+
+@dataclass(frozen=True, slots=True)
+class CodexSessionContinuityRetirement:
+    retired_bridge_sessions: int
+    deleted_sticky_bindings: int
 
 
 async def _observe_http_bridge_receive_owners(
@@ -151,6 +165,7 @@ class _HTTPBridgeLifecycleService(Protocol):
     _http_bridge_previous_response_index: dict[tuple[str, str | None], _HTTPBridgeSessionKey]
     _http_bridge_sessions: dict[_HTTPBridgeSessionKey, _HTTPBridgeSession]
     _http_bridge_turn_state_index: dict[tuple[str, str | None], _HTTPBridgeSessionKey]
+    _repo_factory: ProxyRepoFactory
 
     @staticmethod
     def _http_bridge_runtime_settings() -> Settings: ...
@@ -244,6 +259,21 @@ class _HTTPBridgeLifecycleService(Protocol):
 
     async def _release_durable_http_bridge_session_ownership(self, session: _HTTPBridgeSession) -> None: ...
 
+    async def _claim_durable_http_bridge_session(
+        self,
+        session: _HTTPBridgeSession,
+        *,
+        allow_takeover: bool,
+    ) -> None: ...
+
+    def _promote_http_bridge_session_to_codex_affinity(
+        self,
+        session: _HTTPBridgeSession,
+        *,
+        turn_state: str,
+        settings: Settings,
+    ) -> None: ...
+
     def _defer_next_durable_http_bridge_session_refresh(
         self,
         session: _HTTPBridgeSession,
@@ -278,6 +308,64 @@ class _HTTPBridgeLifecycleService(Protocol):
 
 
 class _HTTPBridgeLifecycleMixin:
+    async def retire_codex_session_continuity(
+        self: _HTTPBridgeLifecycleService,
+        *,
+        session_policy_id: str,
+        tenant_id: str,
+        affinity_key: str,
+        raw_root_session_id: str,
+        apply_policy_repair: Callable[[], Awaitable[_RepairResultT]],
+    ) -> tuple[_RepairResultT, CodexSessionContinuityRetirement]:
+        """Apply a policy repair while bridge admission is gated, then retire continuity."""
+
+        legacy_affinity_keys = {raw_root_session_id}
+        sessions_to_close: list[_HTTPBridgeSession] = []
+        observed_session_ids: set[int] = set()
+        async with self._http_bridge_lock:
+            for session in self._http_bridge_sessions.values():
+                if session.affinity.session_policy_id != session_policy_id or id(session) in observed_session_ids:
+                    continue
+                observed_session_ids.add(id(session))
+                pending_count = await self._http_bridge_pending_count(session)
+                if pending_count > 0 or session.submit_lease_count > 0:
+                    raise CodexSessionContinuityBusyError(
+                        "Active HTTP bridge work prevents administrative session rerouting."
+                    )
+                if session.affinity.legacy_sticky_key:
+                    legacy_affinity_keys.add(session.affinity.legacy_sticky_key)
+                sessions_to_close.append(session)
+            policy_result = await apply_policy_repair()
+            for session in sessions_to_close:
+                self._detach_http_bridge_session_indexes_locked(session)
+            for key, session in tuple(self._http_bridge_sessions.items()):
+                if id(session) in observed_session_ids:
+                    self._http_bridge_sessions.pop(key, None)
+
+        for session in sessions_to_close:
+            await self._close_http_bridge_session(
+                session,
+                error_code="codex_session_admin_reroute",
+                error_message="Codex session continuity was invalidated for administrative rerouting",
+            )
+
+        sticky_targets = [
+            (tenant_id, affinity_key, StickySessionKind.CODEX_SESSION),
+            *(
+                (LEGACY_STICKY_TENANT_ID, legacy_key, StickySessionKind.CODEX_SESSION)
+                for legacy_key in sorted(legacy_affinity_keys)
+            ),
+        ]
+        async with self._repo_factory() as repositories:
+            deleted_sticky_bindings = await repositories.sticky_sessions.delete_scoped_entries(sticky_targets)
+        return (
+            policy_result,
+            CodexSessionContinuityRetirement(
+                retired_bridge_sessions=len(sessions_to_close),
+                deleted_sticky_bindings=len(deleted_sticky_bindings),
+            ),
+        )
+
     async def close_all_http_bridge_sessions(self: _HTTPBridgeLifecycleService) -> None:
         async with self._http_bridge_lock:
             sessions_to_close = list(self._http_bridge_sessions.values())
@@ -538,18 +626,12 @@ class _HTTPBridgeLifecycleMixin:
 
             guardian_task = asyncio.create_task(
                 run_accounting_guardian(),
-                name=(
-                    "http-bridge-discarded-accounting-guardian-"
-                    f"{accounting.request_state.request_id}"
-                ),
+                name=(f"http-bridge-discarded-accounting-guardian-{accounting.request_state.request_id}"),
             )
             _track_existing_background_task(
                 self._proxy_cleanup_tasks,
                 guardian_task,
-                label=(
-                    "HTTP bridge discarded accounting guardian "
-                    f"request_id={accounting.request_state.request_id}"
-                ),
+                label=(f"HTTP bridge discarded accounting guardian request_id={accounting.request_state.request_id}"),
             )
 
             def recover_prestart_cancellation(completed: asyncio.Task[None]) -> None:
@@ -568,10 +650,7 @@ class _HTTPBridgeLifecycleMixin:
             if session.discarded_accounting_reconciliation_owned:
                 return
             session.discarded_accounting_reconciliation_owned = True
-            if (
-                not session.discarded_request_accounting
-                and not session.anonymous_discarded_request_accounting
-            ):
+            if not session.discarded_request_accounting and not session.anonymous_discarded_request_accounting:
                 session.discarded_response_ids.clear()
                 return
             if not session.upstream_close_owned:
@@ -612,8 +691,7 @@ class _HTTPBridgeLifecycleMixin:
                     if current_task is not None:
                         current_task.uncancel()
                     logger.warning(
-                        "HTTP bridge discarded reconciliation retained after cancellation "
-                        "account_id=%s model=%s",
+                        "HTTP bridge discarded reconciliation retained after cancellation account_id=%s model=%s",
                         session.account.id,
                         session.request_model,
                     )
@@ -627,8 +705,7 @@ class _HTTPBridgeLifecycleMixin:
                     resolution_future = accounting.resolution_future
                     if resolution_future is None:
                         logger.error(
-                            "Discarded accounting missing pre-enrolled guardian; reservation retained "
-                            "request_id=%s",
+                            "Discarded accounting missing pre-enrolled guardian; reservation retained request_id=%s",
                             accounting.request_state.request_id,
                         )
                         continue
@@ -672,10 +749,7 @@ class _HTTPBridgeLifecycleMixin:
             _track_existing_background_task(
                 self._proxy_cleanup_tasks,
                 reconciliation_task,
-                label=(
-                    "HTTP bridge discarded reconciliation "
-                    f"affinity_kind={session.key.affinity_kind}"
-                ),
+                label=(f"HTTP bridge discarded reconciliation affinity_kind={session.key.affinity_kind}"),
             )
 
             def recover_prestart_cancellation(completed: asyncio.Task[None]) -> None:
@@ -814,10 +888,7 @@ class _HTTPBridgeLifecycleMixin:
                         error_message="HTTP bridge session closed before discarded response completed",
                     ),
                     name=f"http-bridge-discarded-settlement-{accounting.request_state.request_id}",
-                    label=(
-                        "HTTP bridge discarded settlement "
-                        f"request_id={accounting.request_state.request_id}"
-                    ),
+                    label=(f"HTTP bridge discarded settlement request_id={accounting.request_state.request_id}"),
                 )
         else:
             await self._handoff_http_bridge_discarded_accounting_reconciliation(session)
@@ -871,6 +942,60 @@ class _HTTPBridgeLifecycleMixin:
         session: _HTTPBridgeSession,
         turn_state: str,
     ) -> None:
+        if session.recovery_probe:
+            async with session.lifecycle_lock:
+                if session.closed or not session.recovery_probe:
+                    return
+                original_key = session.key
+                original_affinity = session.affinity
+                original_codex_session = session.codex_session
+                original_downstream_turn_state = session.downstream_turn_state
+                original_downstream_turn_state_aliases = set(session.downstream_turn_state_aliases)
+                original_idle_ttl_seconds = session.idle_ttl_seconds
+                original_headers = session.headers
+                hard_key = _HTTPBridgeSessionKey("turn_state_header", turn_state, session.key.api_key_id)
+                self._promote_http_bridge_session_to_codex_affinity(
+                    session,
+                    turn_state=turn_state,
+                    settings=self._http_bridge_runtime_settings(),
+                )
+                session.key = hard_key
+                registered = False
+                try:
+                    await self._claim_durable_http_bridge_session(session, allow_takeover=False)
+                    async with self._http_bridge_lock:
+                        current = self._http_bridge_sessions.get(hard_key)
+                        if not session.closed and (current is None or current is session):
+                            self._http_bridge_sessions[hard_key] = session
+                            for alias in session.downstream_turn_state_aliases:
+                                self._http_bridge_turn_state_index[
+                                    _http_bridge_turn_state_alias_key(alias, hard_key.api_key_id)
+                                ] = hard_key
+                            session.recovery_probe = False
+                            registered = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Recovery probe bridge could not promote to hard continuity account_id=%s",
+                        session.account.id,
+                        exc_info=True,
+                    )
+                finally:
+                    if not registered:
+                        await _await_shielded_cleanup(
+                            self._release_durable_http_bridge_session_ownership(session),
+                            label="recovery probe durable promotion rollback",
+                        )
+                        session.key = original_key
+                        session.affinity = original_affinity
+                        session.codex_session = original_codex_session
+                        session.downstream_turn_state = original_downstream_turn_state
+                        session.downstream_turn_state_aliases = original_downstream_turn_state_aliases
+                        session.idle_ttl_seconds = original_idle_ttl_seconds
+                        session.headers = original_headers
+            return
+
         async with self._http_bridge_lock:
             if session.closed:
                 return

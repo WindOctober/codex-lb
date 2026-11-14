@@ -32,7 +32,13 @@ from app.core.types import JsonValue
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
 from app.core.utils.sse import parse_sse_data_json
 from app.core.utils.time import utcnow
-from app.db.models import ACCOUNT_PROVIDER_OPENAI_OAUTH, Account, AccountStatus
+from app.db.models import (
+    ACCOUNT_PROVIDER_OPENAI_OAUTH,
+    Account,
+    AccountStatus,
+    CodexSessionRoutingClass,
+    CodexTurnRiskVerdict,
+)
 from app.modules.accounts import auth_manager as auth_manager_module
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
@@ -40,6 +46,7 @@ from app.modules.api_keys.service import ApiKeyData, ApiKeysService, ApiKeyUsage
 from app.modules.proxy import api as proxy_api
 from app.modules.proxy import request_policy as proxy_request_policy
 from app.modules.proxy import service as proxy_service
+from app.modules.proxy._service import affinity as proxy_affinity
 from app.modules.proxy._service import search as proxy_search
 from app.modules.proxy._service import streaming as proxy_streaming
 from app.modules.proxy._service.support import (
@@ -471,6 +478,55 @@ async def test_direct_local_terminal_reservation_release_retries_fresh_persisten
 
 
 @pytest.mark.asyncio
+async def test_direct_session_route_cancellation_releases_reservation_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _api_key_data()
+    reservation = ApiKeyUsageReservationData(
+        reservation_id="res-direct-session-route-cancel",
+        key_id=api_key.id,
+        model="gpt-5.6-sol",
+    )
+    route_started = asyncio.Event()
+    route_cancelled = asyncio.Event()
+
+    async def blocked_session_route(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        route_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            route_cancelled.set()
+            raise
+
+    release = AsyncMock()
+    select_account = AsyncMock(side_effect=AssertionError("cancelled route must not select an account"))
+    monkeypatch.setattr(service, "_resolve_codex_session_route", blocked_session_route)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(ApiKeysService, "release_usage_reservation", release)
+
+    stream = service.stream_responses(
+        ResponsesRequest.model_validate({"model": "gpt-5.6-sol", "input": "classify me", "stream": True}),
+        {},
+        codex_session_affinity=True,
+        api_key=api_key,
+        api_key_reservation=reservation,
+    )
+    next_event = asyncio.create_task(anext(stream))
+    await asyncio.wait_for(route_started.wait(), timeout=0.1)
+
+    next_event.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await next_event
+    await asyncio.wait_for(route_cancelled.wait(), timeout=0.1)
+    await service.close_proxy_cleanup_tasks()
+
+    release.assert_awaited_once_with(reservation.reservation_id)
+    select_account.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_scheduled_unclaimed_reservation_release_retries_once_after_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -715,6 +771,51 @@ async def test_direct_first_event_failure_transfers_reservation_before_terminal_
     assert settlement.cache_write_tokens == 7
     assert request_logs.calls[-1]["cache_write_tokens"] == 7
     release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_cyber_policy_error_escalates_resolved_session_before_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc-direct-cyber-policy")
+    persist_escalation = AsyncMock()
+
+    async def failed_stream(*args: object, **kwargs: object):
+        del args, kwargs
+        yield (
+            'data: {"type":"response.failed","response":{"id":"resp-direct-cyber-policy",'
+            '"status":"failed","error":{"code":"cyber_policy",'
+            '"type":"invalid_request_error","message":"request blocked"}}}\n\n'
+        )
+
+    monkeypatch.setattr(service, "_core_stream_responses_compatible", failed_stream)
+    monkeypatch.setattr(service, "_persist_codex_cyber_policy_escalation", persist_escalation)
+    stream = service._stream_once(
+        account,
+        ResponsesRequest.model_validate({"model": "gpt-5.6-sol", "input": "hello"}),
+        {},
+        "req-direct-cyber-policy",
+        False,
+        request_started_at=time.monotonic(),
+        api_key=None,
+        settlement=proxy_streaming._StreamSettlement(),
+        suppress_text_done_events=False,
+        upstream_stream_transport=None,
+        request_transport="http",
+        codex_session_policy_id="11111111-1111-4111-8111-111111111111",
+        request_deadline_at=time.monotonic() + 60.0,
+    )
+
+    first = await anext(stream)
+
+    assert '"code":"cyber_policy"' in first
+    persist_escalation.assert_awaited_once_with(
+        session_policy_id="11111111-1111-4111-8111-111111111111",
+        error_code="cyber_policy",
+    )
+    await stream.aclose()
+    await service.close_proxy_cleanup_tasks()
 
 
 @pytest.mark.asyncio
@@ -2146,6 +2247,7 @@ class _RequestLogsRecorder:
         response_id: str,
         api_key_id: str | None,
         session_id: str | None = None,
+        strict_session_scope: bool = False,
     ) -> str | None:
         key = (response_id, api_key_id, session_id)
         self.lookup_calls.append(key)
@@ -2154,7 +2256,7 @@ class _RequestLogsRecorder:
         owner = self.response_owner_by_id.get(key)
         if owner is not None:
             return owner
-        if session_id is not None:
+        if session_id is not None and not strict_session_scope:
             return self.response_owner_by_id.get((response_id, api_key_id, None))
         return None
 
@@ -2204,6 +2306,7 @@ def _make_proxy_settings(*, log_proxy_service_tier_trace: bool) -> SimpleNamespa
         prefer_earlier_reset_accounts=False,
         sticky_threads_enabled=False,
         sticky_reallocation_budget_threshold_pct=95.0,
+        starred_account_override_enabled=False,
         upstream_stream_transport="default",
         openai_cache_affinity_max_age_seconds=300,
         openai_prompt_cache_key_derivation_enabled=True,
@@ -2252,6 +2355,82 @@ def _make_account(account_id: str) -> Account:
         status=AccountStatus.ACTIVE,
         deactivation_reason=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kyc_requirement", "ordinary_non_kyc_routing", "expected_requirement", "expected_override"),
+    [
+        ("forbidden", True, "any", True),
+        ("required", False, "required", False),
+    ],
+)
+async def test_starred_account_override_only_widens_ordinary_non_kyc_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    kyc_requirement: str,
+    ordinary_non_kyc_routing: bool,
+    expected_requirement: str,
+    expected_override: bool,
+) -> None:
+    settings = _make_proxy_settings(log_proxy_service_tier_trace=False)
+    settings.starred_account_override_enabled = True
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    selected = _make_account("selected")
+    select_account = AsyncMock(return_value=AccountSelection(account=selected, error_message=None))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+
+    result = await service._select_account_with_budget_inner(
+        time.monotonic() + 1.0,
+        request_id="starred-override-test",
+        kind="stream",
+        sticky_key="canonical-session-key",
+        sticky_kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:test",
+        kyc_requirement=cast(proxy_service.KycRequirement, kyc_requirement),
+        ordinary_non_kyc_routing=ordinary_non_kyc_routing,
+        allow_sticky_mutation=False,
+    )
+
+    assert result.account is selected
+    call = select_account.await_args
+    assert call is not None
+    assert call.kwargs["kyc_requirement"] == expected_requirement
+    assert call.kwargs["rebind_to_starred_priority"] is expected_override
+    assert call.kwargs["allow_sticky_mutation"] is expected_override
+
+
+@pytest.mark.asyncio
+async def test_least_loaded_disables_starred_account_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_proxy_settings(log_proxy_service_tier_trace=False)
+    settings.starred_account_override_enabled = True
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    selected = _make_account("selected")
+    select_account = AsyncMock(return_value=AccountSelection(account=selected, error_message=None))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+
+    result = await service._select_account_with_budget_inner(
+        time.monotonic() + 1.0,
+        request_id="least-loaded-starred-override-test",
+        kind="stream",
+        sticky_key="canonical-session-key",
+        sticky_kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:test",
+        routing_strategy="least_loaded",
+        kyc_requirement="forbidden",
+        ordinary_non_kyc_routing=True,
+        allow_sticky_mutation=False,
+    )
+
+    assert result.account is selected
+    call = select_account.await_args
+    assert call is not None
+    assert call.kwargs["kyc_requirement"] == "forbidden"
+    assert call.kwargs["rebind_to_starred_priority"] is False
+    assert call.kwargs["allow_sticky_mutation"] is False
 
 
 @pytest.mark.asyncio
@@ -5927,19 +6106,38 @@ def test_sticky_key_for_compact_request_prefers_codex_session_affinity():
 
 
 def test_sticky_key_from_session_header_accepts_aliases_in_priority_order():
+    assert proxy_service._sticky_key_from_session_header({"Session-Id": "sid_current"}) == "sid_current"
     assert proxy_service._sticky_key_from_session_header({"session_id": "sid_1"}) == "sid_1"
     assert proxy_service._sticky_key_from_session_header({"x-codex-session-id": "sid_2"}) == "sid_2"
     assert proxy_service._sticky_key_from_session_header({"x-codex-conversation-id": "sid_3"}) == "sid_3"
     assert (
         proxy_service._sticky_key_from_session_header(
             {
+                "Session-Id": "sid_current",
                 "x-codex-conversation-id": "sid_3",
                 "x-codex-session-id": "sid_2",
                 "session_id": "sid_1",
             }
         )
-        == "sid_1"
+        == "sid_current"
     )
+
+
+def test_legacy_codex_sticky_key_matches_pre_tenant_affinity_precedence() -> None:
+    identity = cast(
+        Any,
+        SimpleNamespace(root_session_id="root-session-id"),
+    )
+
+    assert (
+        proxy_affinity._legacy_codex_sticky_key(
+            {"Session-Id": "session-header", "X-Codex-Turn-State": "legacy-turn-state"},
+            identity,
+        )
+        == "legacy-turn-state"
+    )
+    assert proxy_affinity._legacy_codex_sticky_key({"Session-Id": "session-header"}, identity) == "session-header"
+    assert proxy_affinity._legacy_codex_sticky_key({}, identity) == "root-session-id"
 
 
 def test_owner_lookup_session_id_from_headers_prefers_turn_state_then_session_aliases():
@@ -6232,6 +6430,38 @@ async def test_service_compact_budget_does_not_override_unbounded_read_timeout(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+async def test_compact_releases_owned_reservation_when_session_admission_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
+) -> None:
+    settings = _make_proxy_settings(log_proxy_service_tier_trace=False)
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _api_key_data()
+    reservation = ApiKeyUsageReservationData(
+        reservation_id="res-compact-admission-failure", key_id=api_key.id, model="gpt-5.6-sol"
+    )
+    ownership = _CompactReservationOwnership()
+    settlement = AsyncMock()
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_resolve_codex_session_route", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_begin_codex_session_inference", AsyncMock(side_effect=error_type("admission")))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", settlement)
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.6-sol", "instructions": "summarize", "input": []})
+
+    with pytest.raises(error_type):
+        await service.compact_responses(
+            payload, {}, api_key=api_key, api_key_reservation=reservation, reservation_ownership=ownership
+        )
+
+    assert ownership.transferred
+    settlement.assert_awaited_once()
+    assert settlement.await_args.kwargs["api_key_reservation"] is reservation
+    assert settlement.await_args.kwargs["response"] is None
+
+
+@pytest.mark.asyncio
 async def test_compact_authoritative_usage_is_settled_when_success_bookkeeping_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6277,9 +6507,7 @@ async def test_compact_authoritative_usage_is_settled_when_success_bookkeeping_f
         )
 
     monkeypatch.setattr(proxy_service, "core_compact_responses", compact_with_usage)
-    payload = ResponsesCompactRequest.model_validate(
-        {"model": "gpt-5.6-sol", "instructions": "summarize", "input": []}
-    )
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.6-sol", "instructions": "summarize", "input": []})
 
     with pytest.raises(RuntimeError, match="bookkeeping unavailable"):
         await service.compact_responses(
@@ -8199,7 +8427,7 @@ async def test_next_websocket_receive_timeout_ignores_startup_deadline_after_res
     )
 
     assert timeout is not None
-    assert timeout.timeout_seconds == pytest.approx(300.0)
+    assert timeout.timeout_seconds == pytest.approx(290.0)
     assert timeout.error_code == "stream_idle_timeout"
     assert timeout.response_created_request_ids == frozenset()
     assert timeout.response_created_request_tokens == frozenset()
@@ -8845,9 +9073,7 @@ async def test_anonymous_late_direct_error_reconciles_sole_expired_request_usage
 
     assert retired is True
     assert expired_request.api_key_reservation is None
-    assert list(upstream_control.anonymous_discarded_request_accounting) == [
-        expired_request.request_id
-    ]
+    assert list(upstream_control.anonymous_discarded_request_accounting) == [expired_request.request_id]
     assert list(pending_requests) == []
     guardian = next(
         task
@@ -9064,9 +9290,7 @@ async def test_direct_anonymous_terminal_with_discarded_tombstone_and_live_sibli
     schedule_finalization.assert_not_called()
     assert list(pending_requests) == [sibling_state]
     assert upstream_control.discarded_response_ids == {discarded_response_id}
-    assert upstream_control.discarded_request_accounting == {
-        discarded_response_id: accounting
-    }
+    assert upstream_control.discarded_request_accounting == {discarded_response_id: accounting}
     assert accounting.api_key_reservation is discarded_reservation
     assert upstream_control.retire_ambiguous_transport is True
     assert upstream_control.suppress_downstream_event is True
@@ -9106,9 +9330,7 @@ async def test_direct_pending_accounting_transfer_is_atomic_before_late_terminal
     assert list(pending_requests) == []
     assert list(requests_to_fail) == [request_state]
     assert request_state.api_key_reservation is None
-    assert upstream_control.discarded_request_accounting[
-        "resp_ws_atomic_transfer"
-    ].api_key_reservation is reservation
+    assert upstream_control.discarded_request_accounting["resp_ws_atomic_transfer"].api_key_reservation is reservation
     guardian = next(
         task
         for task in service._proxy_cleanup_tasks
@@ -9571,6 +9793,10 @@ async def test_finalize_websocket_request_state_updates_balancer_state(monkeypat
     assert handle_args.args[0] == account
     assert handle_args.args[2] == "rate_limit_exceeded"
     assert failed_upstream_control.reconnect_requested is True
+    assert request_logs.calls[-1]["error_code"] == "rate_limit_exceeded"
+    assert request_logs.calls[-1]["error_message"].startswith("Upstream request was rate limited [")
+    assert "category=rate_limit" in request_logs.calls[-1]["error_message"]
+    assert "slow down" not in request_logs.calls[-1]["error_message"]
 
     record_success.reset_mock()
     handle_stream_error.reset_mock()
@@ -9611,6 +9837,64 @@ async def test_finalize_websocket_request_state_updates_balancer_state(monkeypat
     handle_stream_error.assert_not_awaited()
     assert incomplete_upstream_control.reconnect_requested is False
     assert request_logs.calls[-1]["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_shared_websocket_finalizer_escalates_only_associated_cyber_policy_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc-ws-cyber-policy")
+    persist_escalation = AsyncMock()
+    settle_usage = AsyncMock(return_value=True)
+    monkeypatch.setattr(service, "_persist_codex_cyber_policy_escalation", persist_escalation)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage_with_fallback", settle_usage)
+
+    payload: dict[str, JsonValue] = {
+        "type": "response.failed",
+        "response": {
+            "id": "resp-ws-cyber-policy",
+            "status": "failed",
+            "error": {
+                "code": "cyber_policy",
+                "type": "invalid_request_error",
+                "message": "request blocked",
+            },
+        },
+    }
+    event = parse_sse_event(f"data: {json.dumps(payload)}\n\n")
+    assert event is not None
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-ws-cyber-policy",
+        model="gpt-5.6-sol",
+        service_tier="default",
+        reasoning_effort="medium",
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        affinity_policy=proxy_service._AffinityPolicy(
+            session_policy_id="22222222-2222-4222-8222-222222222222",
+        ),
+    )
+
+    await service._finalize_websocket_request_state(
+        request_state,
+        account=account,
+        account_id_value=account.id,
+        event=event,
+        event_type="response.failed",
+        payload=payload,
+        api_key=None,
+        api_key_reservation=None,
+        upstream_control=proxy_service._WebSocketUpstreamControl(),
+        response_create_gate=asyncio.Semaphore(1),
+    )
+
+    persist_escalation.assert_awaited_once_with(
+        session_policy_id="22222222-2222-4222-8222-222222222222",
+        error_code="cyber_policy",
+    )
+    settlement = settle_usage.await_args.args[2]
+    assert settlement.error_code == "cyber_policy"
 
 
 @pytest.mark.asyncio
@@ -10045,8 +10329,8 @@ async def test_http_bridge_retry_cancellation_settles_usage_captured_before_deta
                     },
                 },
                 separators=(",", ":"),
-                ),
-            )
+            ),
+        )
     await service._close_http_bridge_session(session)
     await service.close_proxy_cleanup_tasks()
 
@@ -10313,19 +10597,17 @@ async def test_http_bridge_retry_bookkeeping_does_not_block_sibling_terminal_del
     monkeypatch.setattr(service, "_register_http_bridge_previous_response_id", AsyncMock())
     monkeypatch.setattr(service, "_schedule_websocket_request_finalization", Mock())
 
-    retried, terminal_state, has_sibling, terminal_reservation = (
-        await service._retry_http_bridge_terminal_failure(
-            session,
-            request_state=first_state,
-            error_code="server_is_overloaded",
-            error_message="upstream overloaded",
-            payload={"status": 503},
-            response_id=first_state.response_id,
-            prefer_previous_response_not_found=False,
-            previous_response_id_hint=None,
-            reset_response_state=True,
-            allow_precreated_terminal_fallback=False,
-        )
+    retried, terminal_state, has_sibling, terminal_reservation = await service._retry_http_bridge_terminal_failure(
+        session,
+        request_state=first_state,
+        error_code="server_is_overloaded",
+        error_message="upstream overloaded",
+        payload={"status": 503},
+        response_id=first_state.response_id,
+        prefer_previous_response_not_found=False,
+        previous_response_id_hint=None,
+        reset_response_state=True,
+        allow_precreated_terminal_fallback=False,
     )
     await asyncio.wait_for(persistence_started.wait(), timeout=1.0)
 
@@ -10694,6 +10976,61 @@ async def test_process_upstream_websocket_text_does_not_match_foreign_completed_
     assert downstream_text == json.dumps(payload, separators=(",", ":"))
     finalize_request_state.assert_not_awaited()
     assert list(pending_requests) == [pending_request]
+
+
+@pytest.mark.asyncio
+async def test_direct_websocket_persists_cyber_policy_before_terminal_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc-ws-cyber-before-delivery")
+    persist_escalation = AsyncMock()
+    schedule_finalization = Mock()
+    monkeypatch.setattr(service, "_persist_codex_cyber_policy_escalation", persist_escalation)
+    monkeypatch.setattr(service, "_schedule_websocket_request_finalization", schedule_finalization)
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-ws-cyber-before-delivery",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort="medium",
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        response_id="resp-ws-cyber-before-delivery",
+        affinity_policy=proxy_service._AffinityPolicy(
+            session_policy_id="33333333-3333-4333-8333-333333333333",
+        ),
+    )
+    pending_requests = deque([request_state])
+    payload = {
+        "type": "response.failed",
+        "response": {
+            "id": request_state.response_id,
+            "status": "failed",
+            "error": {
+                "code": "cyber_policy",
+                "type": "invalid_request_error",
+                "message": "request blocked",
+            },
+        },
+    }
+
+    downstream_text = await service._process_upstream_websocket_text(
+        json.dumps(payload, separators=(",", ":")),
+        account=account,
+        account_id_value=account.id,
+        pending_requests=pending_requests,
+        pending_lock=anyio.Lock(),
+        api_key=None,
+        upstream_control=proxy_service._WebSocketUpstreamControl(),
+        response_create_gate=asyncio.Semaphore(1),
+    )
+
+    persist_escalation.assert_awaited_once_with(
+        session_policy_id="33333333-3333-4333-8333-333333333333",
+        error_code="cyber_policy",
+    )
+    assert '"code":"upstream_error"' in downstream_text
+    schedule_finalization.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -11524,9 +11861,7 @@ async def test_grouped_previous_response_failure_assigns_authoritative_usage_onc
 
     assert finalize_request_state.await_count == 2
     usage_owner_calls = [
-        call
-        for call in finalize_request_state.await_args_list
-        if call.kwargs["accounting_event"] is not None
+        call for call in finalize_request_state.await_args_list if call.kwargs["accounting_event"] is not None
     ]
     assert len(usage_owner_calls) == 1
     assert usage_owner_calls[0].args[0] is earliest_request
@@ -11535,10 +11870,7 @@ async def test_grouped_previous_response_failure_assigns_authoritative_usage_onc
     assert usage_event.response.usage is not None
     assert usage_event.response.usage.input_tokens_details is not None
     assert usage_event.response.usage.input_tokens_details.cache_write_tokens == 128
-    assert all(
-        call.kwargs["event_type"] == "response.failed"
-        for call in finalize_request_state.await_args_list
-    )
+    assert all(call.kwargs["event_type"] == "response.failed" for call in finalize_request_state.await_args_list)
     assert list(pending_requests) == []
 
 
@@ -13194,11 +13526,14 @@ async def test_resolve_websocket_previous_response_owner_miss_does_not_evict_kno
         api_key_id=api_key.id,
         account_id="acc_owner",
     )
-    service._remember_websocket_previous_response_owner_miss(
+    missing_owner = await service._resolve_websocket_previous_response_owner(
         previous_response_id="resp_prev_shared",
-        api_key_id=api_key.id,
-        request_cache_scope="req_terminal_b",
+        api_key=api_key,
+        session_id="req_terminal_b",
+        surface="websocket",
+        strict_session_scope=True,
     )
+    assert missing_owner is None
 
     owner = await service._resolve_websocket_previous_response_owner(
         previous_response_id="resp_prev_shared",
@@ -13208,7 +13543,10 @@ async def test_resolve_websocket_previous_response_owner_miss_does_not_evict_kno
     )
 
     assert owner == "acc_owner"
-    assert request_logs.lookup_calls == [("resp_prev_shared", api_key.id, "req_terminal_a")]
+    assert request_logs.lookup_calls == [
+        ("resp_prev_shared", api_key.id, "req_terminal_b"),
+        ("resp_prev_shared", api_key.id, "req_terminal_a"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -15967,3 +16305,995 @@ async def test_direct_websocket_admission_is_hard_bounded_and_late_admission_is_
     allow_late_admission.set()
     await service.close_proxy_cleanup_tasks()
     assert captured_state[0].awaiting_response_created is False
+
+
+@pytest.mark.parametrize(
+    (
+        "incoming_tenant",
+        "incoming_policy",
+        "routing_class",
+        "risk_verdict",
+        "account_kyc_enabled",
+        "expected_reusable",
+    ),
+    [
+        pytest.param("tenant-other", "policy-live", "non_kyc", "ordinary", False, False, id="tenant-mismatch"),
+        pytest.param("tenant-live", "policy-other", "non_kyc", "ordinary", False, False, id="policy-mismatch"),
+        pytest.param("tenant-live", "policy-live", "kyc", "risky", False, False, id="kyc-needs-kyc"),
+        pytest.param("tenant-live", "policy-live", "non_kyc", "ordinary", True, True, id="non-kyc-allows-kyc-fallback"),
+        pytest.param(
+            "tenant-live",
+            "policy-live",
+            "unestablished",
+            "risky",
+            False,
+            False,
+            id="risky-unestablished-needs-kyc",
+        ),
+        pytest.param(
+            "tenant-live",
+            "policy-live",
+            "unestablished",
+            "indeterminate",
+            False,
+            False,
+            id="indeterminate-unestablished-needs-kyc",
+        ),
+        pytest.param("tenant-live", "policy-live", "non_kyc", "ordinary", False, True, id="matching-non-kyc"),
+        pytest.param("tenant-live", "policy-live", "kyc", "risky", True, True, id="matching-kyc"),
+        pytest.param(
+            "tenant-live",
+            "policy-live",
+            "unestablished",
+            "risky",
+            True,
+            True,
+            id="risky-unestablished-on-kyc",
+        ),
+    ],
+)
+def test_live_http_bridge_reuse_enforces_session_policy_and_kyc_class(
+    incoming_tenant: str,
+    incoming_policy: str,
+    routing_class: str,
+    risk_verdict: str,
+    account_kyc_enabled: bool,
+    expected_reusable: bool,
+) -> None:
+    account = _make_account("acc-live-policy-reuse")
+    account.kyc_enabled = account_kyc_enabled
+    key = proxy_service._HTTPBridgeSessionKey("codex_session", "canonical-live-session", None)
+    session = proxy_service._HTTPBridgeSession(
+        key=key,
+        headers={},
+        affinity=proxy_service._AffinityPolicy(
+            key=key.affinity_key,
+            kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            tenant_id="tenant-live",
+            session_policy_id="policy-live",
+            turn_risk_verdict="ordinary",
+            session_routing_class="non_kyc",
+        ),
+        request_model=None,
+        account=account,
+        upstream=cast(UpstreamResponsesWebSocket, SimpleNamespace()),
+        upstream_control=proxy_service._WebSocketUpstreamControl(),
+        pending_requests=deque(),
+        pending_lock=anyio.Lock(),
+        response_create_gate=asyncio.Semaphore(1),
+        queued_request_count=0,
+        last_used_at=time.monotonic(),
+        idle_ttl_seconds=120.0,
+    )
+    incoming_affinity = proxy_service._AffinityPolicy(
+        key=key.affinity_key,
+        kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        tenant_id=incoming_tenant,
+        session_policy_id=incoming_policy,
+        turn_risk_verdict=risk_verdict,
+        session_routing_class=routing_class,
+    )
+
+    assert (
+        proxy_service._http_bridge_session_reusable_for_request(
+            session=session,
+            key=key,
+            incoming_turn_state=None,
+            previous_response_id=None,
+            request_model=None,
+            incoming_affinity=incoming_affinity,
+        )
+        is expected_reusable
+    )
+
+
+@pytest.mark.asyncio
+async def test_direct_responses_resolves_session_policy_before_affinity_and_owner_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc-direct-policy-order")
+    call_order: list[str] = []
+    canonical_affinity_key = f"codex-affinity:v1:{'a' * 64}"
+    tenant_key = f"codex-tenant:v1:{'b' * 64}"
+    route = SimpleNamespace(
+        identity=SimpleNamespace(
+            affinity_key=canonical_affinity_key,
+            transport_affinity_key=canonical_affinity_key,
+            tenant_scope=SimpleNamespace(key=tenant_key),
+            thread_alias_key=f"codex-alias:v1:{'d' * 64}",
+            turn_alias_key=f"codex-alias:v1:{'c' * 64}",
+        ),
+        session_policy_id="session-policy-direct",
+        thread_activity_id="thread-activity-direct",
+        thread_activity_generation=0,
+        turn_risk_verdict=SimpleNamespace(value="ordinary"),
+        routing_class=SimpleNamespace(value="non_kyc"),
+    )
+
+    async def resolve_route(*args: object, **kwargs: object) -> object:
+        del args
+        call_order.append("policy")
+        assert kwargs["classify_new_user_turn"] is True
+        return route
+
+    original_affinity = proxy_streaming._sticky_key_for_responses_request
+
+    def resolve_affinity(*args: object, **kwargs: object) -> object:
+        call_order.append("affinity")
+        return original_affinity(*args, **kwargs)
+
+    async def resolve_owner(**kwargs: object) -> None:
+        del kwargs
+        call_order.append("owner")
+        return None
+
+    async def upstream_stream(*args: object, **kwargs: object):
+        del args, kwargs
+        yield 'data: {"type":"response.completed","response":{"id":"resp-direct-policy-order"}}\n\n'
+
+    select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    monkeypatch.setattr(service, "_resolve_codex_session_route", resolve_route)
+    monkeypatch.setattr(proxy_streaming, "_sticky_key_for_responses_request", resolve_affinity)
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", resolve_owner)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", AsyncMock(return_value=True))
+    monkeypatch.setattr(proxy_service, "core_stream_responses", upstream_stream)
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "input": "classify before continuity",
+            "previous_response_id": "resp-direct-policy-anchor",
+            "stream": True,
+        }
+    )
+    chunks = [
+        chunk
+        async for chunk in service.stream_responses(
+            payload,
+            {"session_id": "wire-session-alias"},
+            codex_session_affinity=True,
+        )
+    ]
+    await service.close_proxy_cleanup_tasks()
+
+    assert chunks
+    assert call_order == ["policy", "affinity", "owner"]
+    selection = select_account.await_args
+    assert selection is not None
+    assert selection.kwargs["sticky_key"] == canonical_affinity_key
+    assert selection.kwargs["legacy_sticky_key"] == "wire-session-alias"
+    assert selection.kwargs["sticky_tenant_id"] == tenant_key
+    assert selection.kwargs["codex_session_policy_id"] == "session-policy-direct"
+
+
+def _direct_supersession_route(
+    *,
+    thread_marker: str = "1",
+    turn_marker: str = "2",
+) -> SimpleNamespace:
+    canonical_affinity_key = f"codex-affinity:v1:{'a' * 64}"
+    tenant_key = f"codex-tenant:v1:{'b' * 64}"
+    return SimpleNamespace(
+        identity=SimpleNamespace(
+            affinity_key=canonical_affinity_key,
+            transport_affinity_key=canonical_affinity_key,
+            tenant_scope=SimpleNamespace(key=tenant_key),
+            root_session_id="11111111-1111-4111-8111-111111111111",
+            thread_alias_key=f"codex-alias:v1:{thread_marker * 64}",
+            turn_alias_key=f"codex-alias:v1:{turn_marker * 64}",
+        ),
+        session_policy_id="session-policy-supersession",
+        tenant_id=tenant_key,
+        thread_activity_id="thread-activity-supersession",
+        thread_activity_generation=1,
+        turn_risk_verdict=SimpleNamespace(value="ordinary"),
+        routing_class=SimpleNamespace(value="non_kyc"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_direct_stream_lease_replacement_is_fenced_and_keeps_distinct_keys_concurrent() -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    route = _direct_supersession_route()
+    distinct_turn = _direct_supersession_route(turn_marker="3")
+    distinct_thread = _direct_supersession_route(thread_marker="4")
+
+    first = await service._acquire_direct_stream_lease(route, request_id="req-first")
+    other_turn = await service._acquire_direct_stream_lease(distinct_turn, request_id="req-other-turn")
+    other_thread = await service._acquire_direct_stream_lease(distinct_thread, request_id="req-other-thread")
+    successor = await service._acquire_direct_stream_lease(route, request_id="req-successor")
+
+    assert first is not None
+    assert successor is not None
+    assert other_turn is not None
+    assert other_thread is not None
+    assert first.superseded.is_set()
+    assert first.superseded_by_request_id == "req-successor"
+    assert not successor.superseded.is_set()
+    assert not other_turn.superseded.is_set()
+    assert not other_thread.superseded.is_set()
+
+    await service._release_direct_stream_lease(first)
+    assert service._direct_stream_leases[successor.key] is successor
+    await service._release_direct_stream_lease(successor)
+    await service._release_direct_stream_lease(other_turn)
+    await service._release_direct_stream_lease(other_thread)
+
+    assert not service._direct_stream_leases
+
+
+@pytest.mark.asyncio
+async def test_same_turn_successor_cancels_older_direct_stream_and_emits_stable_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc-direct-supersession")
+    route = _direct_supersession_route()
+    api_key = _api_key_data()
+    old_reservation = ApiKeyUsageReservationData(
+        reservation_id="res-direct-superseded-old",
+        key_id=api_key.id,
+        model="gpt-5.6-sol",
+    )
+    successor_reservation = ApiKeyUsageReservationData(
+        reservation_id="res-direct-supersession-new",
+        key_id=api_key.id,
+        model="gpt-5.6-sol",
+    )
+    old_reading = asyncio.Event()
+    old_cancelled = asyncio.Event()
+    old_closed = asyncio.Event()
+    upstream_calls = 0
+
+    async def upstream_stream(*args: object, **kwargs: object):
+        nonlocal upstream_calls
+        del args, kwargs
+        upstream_calls += 1
+        if upstream_calls == 1:
+            try:
+                yield 'data: {"type":"response.created","response":{"id":"resp-superseded-old"}}\n\n'
+                old_reading.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    old_cancelled.set()
+                    raise
+            finally:
+                old_closed.set()
+            return
+        yield 'data: {"type":"response.created","response":{"id":"resp-supersession-new"}}\n\n'
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp-supersession-new",'
+            '"usage":{"input_tokens":11,"output_tokens":2,"total_tokens":13,'
+            '"input_tokens_details":{"cached_tokens":7}}}}\n\n'
+        )
+
+    async def resolve_route(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        return route
+
+    async def begin_route(incoming: object) -> object:
+        return incoming
+
+    select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    record_success = AsyncMock()
+    settle_reservation = AsyncMock(return_value=True)
+    complete_inference = AsyncMock()
+    classify_error = Mock()
+    monkeypatch.setattr(service, "_resolve_codex_session_route", resolve_route)
+    monkeypatch.setattr(service, "_begin_codex_session_inference", begin_route)
+    monkeypatch.setattr(service, "_complete_codex_session_inference", complete_inference)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_core_stream_responses_compatible", upstream_stream)
+    monkeypatch.setattr(service._load_balancer, "record_success", record_success)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage_with_fallback", settle_reservation)
+    monkeypatch.setattr(service, "_classify_and_schedule_stream_error", classify_error)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.6-sol", "input": "same logical turn", "stream": True})
+
+    async def collect(reservation: ApiKeyUsageReservationData) -> list[str]:
+        return [
+            chunk
+            async for chunk in service.stream_responses(
+                payload.model_copy(deep=True),
+                {},
+                codex_session_affinity=True,
+                api_key=api_key,
+                api_key_reservation=reservation,
+            )
+        ]
+
+    old_task = asyncio.create_task(collect(old_reservation))
+    await asyncio.wait_for(old_reading.wait(), timeout=1.0)
+    successor_task = asyncio.create_task(collect(successor_reservation))
+    old_chunks, successor_chunks = await asyncio.wait_for(
+        asyncio.gather(old_task, successor_task),
+        timeout=2.0,
+    )
+    await asyncio.wait_for(old_cancelled.wait(), timeout=1.0)
+    await asyncio.wait_for(old_closed.wait(), timeout=1.0)
+    await service.close_proxy_cleanup_tasks()
+
+    old_terminal = parse_sse_data_json(old_chunks[-1])
+    assert old_terminal is not None
+    assert old_terminal["type"] == "response.failed"
+    assert old_terminal["response"]["error"]["code"] == "request_superseded"
+    assert any('"type":"response.completed"' in chunk for chunk in successor_chunks)
+    assert upstream_calls == 2
+    assert not service._direct_stream_leases
+
+    superseded_log = next(call for call in request_logs.calls if call["error_code"] == "request_superseded")
+    assert superseded_log["request_id"] == "resp-superseded-old"
+    assert superseded_log["status"] == "error"
+    assert superseded_log["input_tokens"] is None
+    completed_log = next(call for call in request_logs.calls if call["request_id"] == "resp-supersession-new")
+    assert completed_log["status"] == "success"
+    assert completed_log["input_tokens"] == 11
+    settlements_by_reservation = {
+        call.args[1].reservation_id: call.args[2] for call in settle_reservation.await_args_list
+    }
+    assert settlements_by_reservation[old_reservation.reservation_id].status == "error"
+    assert settlements_by_reservation[old_reservation.reservation_id].input_tokens is None
+    assert settlements_by_reservation[successor_reservation.reservation_id].status == "success"
+    assert settlements_by_reservation[successor_reservation.reservation_id].input_tokens == 11
+    complete_inference.assert_awaited_once()
+    record_success.assert_awaited_once_with(account)
+    classify_error.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_direct_terminal_wins_concurrent_same_turn_supersession(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    route = _direct_supersession_route()
+    first_lease = await service._acquire_direct_stream_lease(route, request_id="req-terminal-wins")
+    assert first_lease is not None
+
+    async def completed_then_wait(*args: object, **kwargs: object):
+        del args, kwargs
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp-terminal-wins",'
+            '"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}\n\n'
+        )
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(service, "_core_stream_responses_compatible", completed_then_wait)
+    settlement = proxy_streaming._StreamSettlement()
+    stream = service._stream_once(
+        _make_account("acc-direct-terminal-wins"),
+        ResponsesRequest.model_validate({"model": "gpt-5.6-sol", "input": "hello"}),
+        {},
+        "req-terminal-wins",
+        False,
+        request_started_at=time.monotonic(),
+        api_key=None,
+        settlement=settlement,
+        suppress_text_done_events=False,
+        upstream_stream_transport=None,
+        request_transport="http",
+        request_deadline_at=time.monotonic() + 60.0,
+        direct_stream_lease=first_lease,
+    )
+
+    completed = await anext(stream)
+    assert '"type":"response.completed"' in completed
+    next_event = asyncio.create_task(anext(stream))
+    successor = await service._acquire_direct_stream_lease(route, request_id="req-after-terminal")
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(next_event, timeout=1.0)
+    await service._release_direct_stream_lease(first_lease)
+    await service._release_direct_stream_lease(successor)
+    await service.close_proxy_cleanup_tasks()
+
+    assert settlement.status == "success"
+    assert settlement.input_tokens == 5
+    assert settlement.error_code is None
+    assert request_logs.calls[-1]["request_id"] == "resp-terminal-wins"
+    assert request_logs.calls[-1]["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_direct_clean_eof_is_logged_as_stream_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    settlement = proxy_streaming._StreamSettlement()
+
+    async def clean_eof(*args: object, **kwargs: object):
+        del args, kwargs
+        if False:
+            yield "unreachable"
+
+    monkeypatch.setattr(service, "_core_stream_responses_compatible", clean_eof)
+    stream = service._stream_once(
+        _make_account("acc-direct-clean-eof"),
+        ResponsesRequest.model_validate({"model": "gpt-5.6-sol", "input": "hello"}),
+        {},
+        "req-direct-clean-eof",
+        False,
+        request_started_at=time.monotonic(),
+        api_key=None,
+        settlement=settlement,
+        suppress_text_done_events=False,
+        upstream_stream_transport=None,
+        request_transport="http",
+        request_deadline_at=time.monotonic() + 60.0,
+    )
+
+    assert [chunk async for chunk in stream] == []
+    await service.close_proxy_cleanup_tasks()
+
+    assert settlement.status == "error"
+    assert settlement.error_code == "stream_incomplete"
+    assert settlement.record_success is False
+    assert settlement.account_health_error is True
+    assert request_logs.calls[-1]["status"] == "error"
+    assert request_logs.calls[-1]["error_code"] == "stream_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_direct_downstream_close_before_terminal_keeps_created_response_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    settlement = proxy_streaming._StreamSettlement()
+    upstream_closed = asyncio.Event()
+
+    async def pending_stream(*args: object, **kwargs: object):
+        del args, kwargs
+        try:
+            yield 'data: {"type":"response.created","response":{"id":"resp-downstream-close"}}\n\n'
+            await asyncio.Event().wait()
+        finally:
+            upstream_closed.set()
+
+    monkeypatch.setattr(service, "_core_stream_responses_compatible", pending_stream)
+    stream = service._stream_once(
+        _make_account("acc-direct-downstream-close"),
+        ResponsesRequest.model_validate({"model": "gpt-5.6-sol", "input": "hello"}),
+        {},
+        "req-direct-downstream-close",
+        False,
+        request_started_at=time.monotonic(),
+        api_key=None,
+        settlement=settlement,
+        suppress_text_done_events=False,
+        upstream_stream_transport=None,
+        request_transport="http",
+        request_deadline_at=time.monotonic() + 60.0,
+    )
+
+    first = await anext(stream)
+    assert '"type":"response.created"' in first
+    await stream.aclose()
+    await service.close_proxy_cleanup_tasks()
+
+    assert upstream_closed.is_set()
+    assert settlement.status == "error"
+    assert settlement.error_code == "downstream_cancelled"
+    assert settlement.record_success is False
+    assert settlement.account_health_error is False
+    assert request_logs.calls[-1]["request_id"] == "resp-downstream-close"
+    assert request_logs.calls[-1]["status"] == "error"
+    assert request_logs.calls[-1]["error_code"] == "downstream_cancelled"
+
+
+@pytest.mark.asyncio
+async def test_compact_resolves_continuation_without_classification_and_missing_policy_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    policy_error = proxy_module.ProxyResponseError(
+        503,
+        openai_error(
+            "codex_session_policy_unavailable",
+            "An established Codex session policy is required for this continuation.",
+            error_type="server_error",
+        ),
+    )
+    resolve_route = AsyncMock(side_effect=policy_error)
+    select_account = AsyncMock(side_effect=AssertionError("missing policy must fail before account selection"))
+    upstream_compact = AsyncMock(side_effect=AssertionError("missing policy must fail before upstream contact"))
+    monkeypatch.setattr(service, "_resolve_codex_session_route", resolve_route)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(proxy_service, "core_compact_responses", upstream_compact)
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "compact",
+            "input": [],
+        }
+    )
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(
+            payload,
+            {"session_id": "missing-policy-session"},
+            codex_session_affinity=True,
+        )
+
+    assert _proxy_error_code(exc_info.value) == "codex_session_policy_unavailable"
+    resolve_call = resolve_route.await_args
+    assert resolve_call is not None
+    assert resolve_call.kwargs["classify_new_user_turn"] is False
+    select_account.assert_not_awaited()
+    upstream_compact.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_compact_non_kyc_policy_can_select_kyc_fallback_without_reclassification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("compact-kyc-fallback")
+    account.kyc_enabled = True
+    canonical_affinity_key = f"codex-affinity:v1:{'a' * 64}"
+    tenant_key = f"codex-tenant:v1:{'b' * 64}"
+    route = SimpleNamespace(
+        identity=SimpleNamespace(
+            affinity_key=canonical_affinity_key,
+            transport_affinity_key=canonical_affinity_key,
+            tenant_scope=SimpleNamespace(key=tenant_key),
+            thread_alias_key=f"codex-alias:v1:{'c' * 64}",
+            turn_alias_key=f"codex-alias:v1:{'d' * 64}",
+        ),
+        session_policy_id="compact-non-kyc-policy",
+        thread_activity_id="compact-thread-activity",
+        thread_activity_generation=0,
+        turn_risk_verdict=SimpleNamespace(value="ordinary"),
+        routing_class=SimpleNamespace(value="non_kyc"),
+    )
+    settings = _make_proxy_settings(log_proxy_service_tier_trace=False)
+    resolve_route = AsyncMock(return_value=route)
+    select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    complete_activity = AsyncMock()
+
+    monkeypatch.setattr(service, "_proxy_dashboard_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr(service, "_resolve_codex_session_route", resolve_route)
+    monkeypatch.setattr(service, "_begin_codex_session_inference", AsyncMock(return_value=route))
+    monkeypatch.setattr(service, "_complete_codex_session_inference", complete_activity)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_core_compact_responses_compatible",
+        AsyncMock(return_value=OpenAIResponsePayload.model_validate({"output": []})),
+    )
+
+    response = await service.compact_responses(
+        ResponsesCompactRequest.model_validate(
+            {
+                "model": "gpt-5.6-sol",
+                "instructions": "compact",
+                "input": [],
+            }
+        ),
+        {"session_id": "compact-wire-alias"},
+        codex_session_affinity=True,
+    )
+
+    assert response.output == []
+    resolve_call = resolve_route.await_args
+    assert resolve_call is not None
+    assert resolve_call.kwargs["classify_new_user_turn"] is False
+    selection = select_account.await_args
+    assert selection is not None
+    assert selection.kwargs["codex_session_policy_id"] == "compact-non-kyc-policy"
+    assert selection.kwargs["codex_turn_risk_verdict"] == "ordinary"
+    assert selection.kwargs["sticky_tenant_id"] == tenant_key
+    complete_activity.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_search_resolves_established_root_session_before_selection_or_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    policy_error = proxy_module.ProxyResponseError(
+        503,
+        openai_error(
+            "codex_turn_decision_not_found",
+            "The exact parent Codex turn decision is required for this continuation.",
+            error_type="server_error",
+        ),
+    )
+    resolve_route = AsyncMock(side_effect=policy_error)
+    select_account = AsyncMock(side_effect=AssertionError("missing turn decision must fail before account selection"))
+    upstream_search = AsyncMock(side_effect=AssertionError("missing turn decision must fail before upstream contact"))
+    monkeypatch.setattr(
+        service,
+        "_proxy_dashboard_settings",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                openai_cache_affinity_max_age_seconds=1800,
+                prefer_earlier_reset_accounts=False,
+                routing_strategy="high_waterline",
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_resolve_established_codex_session_route", resolve_route)
+    monkeypatch.setattr(
+        service,
+        "_proxy_runtime_settings",
+        lambda: Settings(
+            codex_search_request_budget_seconds=2.0,
+            codex_search_account_attempt_timeout_seconds=1.0,
+        ),
+    )
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_core_search_codex_compatible", upstream_search)
+
+    started_at = time.monotonic()
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.search_codex(
+            proxy_service.CodexSearchRequest(
+                id="019f6333-70eb-7e62-b5bc-c6ad7eaea812",
+                model="gpt-5.6-sol",
+            ),
+            {},
+            request_started_at=started_at,
+            request_deadline_at=started_at + 1.0,
+        )
+
+    assert _proxy_error_code(exc_info.value) == "codex_turn_decision_not_found"
+    resolve_call = resolve_route.await_args
+    assert resolve_call is not None
+    assert resolve_call.args == ("019f6333-70eb-7e62-b5bc-c6ad7eaea812",)
+    select_account.assert_not_awaited()
+    upstream_search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_search_prefers_established_account_then_uses_policy_compatible_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    fallback = _make_account("alpha-search-fallback")
+    fallback.kyc_enabled = False
+    tenant_key = f"codex-tenant:v1:{'a' * 64}"
+    route = SimpleNamespace(
+        session_policy_id="alpha-search-policy",
+        tenant_id=tenant_key,
+        routing_class=CodexSessionRoutingClass.NON_KYC,
+        routing_version=4,
+        turn_risk_verdict=CodexTurnRiskVerdict.ORDINARY,
+        established_account_id="alpha-search-parent",
+    )
+    resolve_route = AsyncMock(return_value=route)
+    select_account = AsyncMock(
+        side_effect=[
+            AccountSelection(account=None, error_message="parent unavailable", error_code="no_accounts"),
+            AccountSelection(account=fallback, error_message=None),
+        ]
+    )
+    upstream_search = AsyncMock(return_value=proxy_service.CodexSearchResponse(output="search result"))
+    monkeypatch.setattr(service, "_resolve_established_codex_session_route", resolve_route)
+    monkeypatch.setattr(
+        service,
+        "_proxy_runtime_settings",
+        lambda: Settings(
+            codex_search_request_budget_seconds=2.0,
+            codex_search_account_attempt_timeout_seconds=1.0,
+        ),
+    )
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=fallback))
+    monkeypatch.setattr(service, "_core_search_codex_compatible", upstream_search)
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_proxy_dashboard_settings",
+        AsyncMock(return_value=_make_proxy_settings(log_proxy_service_tier_trace=False)),
+    )
+
+    result = await service.search_codex(
+        proxy_service.CodexSearchRequest(
+            id="019f6333-70eb-7e62-b5bc-c6ad7eaea812",
+            model="gpt-5.6-sol",
+        ),
+        {},
+        request_started_at=time.monotonic(),
+        request_deadline_at=time.monotonic() + 1.0,
+    )
+    await service.close_search_background_tasks()
+
+    assert result.output == "search result"
+    assert select_account.await_count == 2
+    first, second = select_account.await_args_list
+    assert first.kwargs["account_ids"] == {"alpha-search-parent"}
+    assert second.kwargs["account_ids"] is None
+    assert second.kwargs["sticky_tenant_id"] == tenant_key
+    assert second.kwargs["codex_session_policy_id"] == "alpha-search-policy"
+    assert second.kwargs["codex_turn_risk_verdict"] == CodexTurnRiskVerdict.ORDINARY
+    upstream_search.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_websocket_policy_mismatch_forces_new_connect_with_policy_selector_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    active_account = _make_account("acc-ws-active-non-kyc")
+    active_account.kyc_enabled = False
+    new_account = _make_account("acc-ws-new-kyc")
+    new_account.kyc_enabled = True
+    existing_affinity = proxy_service._AffinityPolicy(
+        key=f"codex-affinity:v1:{'c' * 64}",
+        kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        tenant_id=f"codex-tenant:v1:{'d' * 64}",
+        session_policy_id="policy-existing",
+        turn_risk_verdict="ordinary",
+        session_routing_class="non_kyc",
+    )
+    incoming_affinity = proxy_service._AffinityPolicy(
+        key=f"codex-affinity:v1:{'e' * 64}",
+        kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        tenant_id=f"codex-tenant:v1:{'d' * 64}",
+        session_policy_id="policy-incoming",
+        turn_risk_verdict="risky",
+        session_routing_class="kyc",
+    )
+
+    assert not proxy_websocket_orchestration._websocket_affinity_can_reuse_account(
+        existing_affinity,
+        incoming_affinity,
+        active_account,
+    )
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws-policy-new-connect",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        request_deadline_at=time.monotonic() + 60.0,
+        affinity_policy=incoming_affinity,
+    )
+    select_account = AsyncMock(return_value=AccountSelection(account=new_account, error_message=None))
+    upstream = cast(UpstreamResponsesWebSocket, SimpleNamespace())
+    open_attempt = AsyncMock(return_value=(new_account, upstream))
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_try_open_websocket_connect_attempt", open_attempt)
+
+    selected_account, selected_upstream = await service._connect_proxy_websocket(
+        {},
+        sticky_key=incoming_affinity.key,
+        sticky_kind=incoming_affinity.kind,
+        prefer_earlier_reset=False,
+        routing_strategy="usage_weighted",
+        model=request_state.model,
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=cast(WebSocket, SimpleNamespace(send_text=AsyncMock())),
+    )
+
+    assert selected_account is new_account
+    assert selected_upstream is upstream
+    selection = select_account.await_args
+    assert selection is not None
+    assert selection.kwargs["sticky_key"] == incoming_affinity.key
+    assert selection.kwargs["sticky_tenant_id"] == incoming_affinity.tenant_id
+    assert selection.kwargs["codex_session_policy_id"] == incoming_affinity.session_policy_id
+    assert selection.kwargs["codex_turn_risk_verdict"] == "risky"
+    open_attempt.assert_awaited_once()
+
+
+@pytest.mark.parametrize("incompatibility", ["policy", "kyc_class"])
+@pytest.mark.asyncio
+async def test_direct_websocket_reconnects_active_upstream_for_incompatible_session_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    incompatibility: str,
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    settings = _make_proxy_settings(log_proxy_service_tier_trace=False)
+    settings.proxy_request_budget_seconds = 60.0
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+
+    first_affinity = proxy_service._AffinityPolicy(
+        key=f"codex-affinity:v1:{'f' * 64}",
+        kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        tenant_id="tenant-direct-resident",
+        session_policy_id="policy-direct-first",
+        turn_risk_verdict="ordinary",
+        session_routing_class="non_kyc",
+    )
+    second_affinity = proxy_service._AffinityPolicy(
+        key=f"codex-affinity:v1:{'1' * 64}",
+        kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        tenant_id="tenant-direct-resident",
+        session_policy_id=("policy-direct-second" if incompatibility == "policy" else first_affinity.session_policy_id),
+        turn_risk_verdict="risky" if incompatibility == "kyc_class" else "ordinary",
+        session_routing_class="kyc" if incompatibility == "kyc_class" else "non_kyc",
+    )
+    first_request = json.dumps(
+        {"type": "response.create", "model": "gpt-5.4", "input": "first"},
+        separators=(",", ":"),
+    )
+    second_request = json.dumps(
+        {"type": "response.create", "model": "gpt-5.4", "input": "second"},
+        separators=(",", ":"),
+    )
+
+    def prepared_request(
+        request_id: str,
+        request_text: str,
+        affinity: proxy_service._AffinityPolicy,
+    ) -> _PreparedWebSocketRequest:
+        request_state = proxy_service._WebSocketRequestState(
+            request_id=request_id,
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=time.monotonic(),
+            request_deadline_at=time.monotonic() + 60.0,
+            request_text=request_text,
+            affinity_policy=affinity,
+        )
+        return _PreparedWebSocketRequest(
+            text_data=request_text,
+            request_state=request_state,
+            affinity_policy=affinity,
+        )
+
+    prepare = AsyncMock(
+        side_effect=[
+            prepared_request("req-direct-resident-first", first_request, first_affinity),
+            prepared_request("req-direct-resident-second", second_request, second_affinity),
+        ]
+    )
+    monkeypatch.setattr(service, "_prepare_websocket_response_create_request", prepare)
+
+    class ResidentUpstream:
+        def __init__(self, response_id: str) -> None:
+            self.sent_text: list[str] = []
+            self.closed = False
+            self._messages: asyncio.Queue[SimpleNamespace] = asyncio.Queue()
+            for payload in (
+                {"type": "response.created", "response": {"id": response_id, "status": "in_progress"}},
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": response_id,
+                        "status": "completed",
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                    },
+                },
+            ):
+                self._messages.put_nowait(
+                    SimpleNamespace(
+                        kind="text",
+                        text=json.dumps(payload, separators=(",", ":")),
+                        data=None,
+                        close_code=None,
+                        error=None,
+                    )
+                )
+
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+
+        async def send_bytes(self, _data: bytes) -> None:
+            return None
+
+        async def receive(self) -> SimpleNamespace:
+            return await self._messages.get()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class Downstream:
+        def __init__(self) -> None:
+            self._step = 0
+            self._first_completed = asyncio.Event()
+            self._second_completed = asyncio.Event()
+            self.sent_text: list[str] = []
+
+        async def receive(self) -> dict[str, object]:
+            if self._step == 0:
+                self._step = 1
+                return {"type": "websocket.receive", "text": first_request}
+            if self._step == 1:
+                await self._first_completed.wait()
+                self._step = 2
+                return {"type": "websocket.receive", "text": second_request}
+            await self._second_completed.wait()
+            return {"type": "websocket.disconnect"}
+
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            payload = json.loads(text)
+            if payload.get("type") != "response.completed":
+                return
+            response_id = (payload.get("response") or {}).get("id")
+            if response_id == "resp-direct-resident-first":
+                self._first_completed.set()
+            elif response_id == "resp-direct-resident-second":
+                self._second_completed.set()
+
+        async def send_bytes(self, _data: bytes) -> None:
+            return None
+
+        async def close(self, code: int = 1000, reason: str | None = None) -> None:
+            del code, reason
+            self._second_completed.set()
+
+    first_upstream = ResidentUpstream("resp-direct-resident-first")
+    second_upstream = ResidentUpstream("resp-direct-resident-second")
+    first_account = _make_account("acc-direct-resident-first")
+    first_account.kyc_enabled = False
+    second_account = _make_account("acc-direct-resident-second")
+    second_account.kyc_enabled = incompatibility == "kyc_class"
+    monkeypatch.setattr(
+        service,
+        "_load_current_codex_session_account",
+        AsyncMock(return_value=first_account),
+    )
+    connect = AsyncMock(
+        side_effect=[
+            (first_account, cast(UpstreamResponsesWebSocket, first_upstream)),
+            (second_account, cast(UpstreamResponsesWebSocket, second_upstream)),
+        ]
+    )
+    monkeypatch.setattr(service, "_connect_proxy_websocket", connect)
+    downstream = Downstream()
+
+    await asyncio.wait_for(
+        service.proxy_responses_websocket(
+            cast(WebSocket, downstream),
+            {},
+            codex_session_affinity=True,
+            openai_cache_affinity=False,
+            api_key=None,
+        ),
+        timeout=2.0,
+    )
+    await service.close_proxy_cleanup_tasks()
+
+    assert connect.await_count == 2
+    assert first_upstream.closed is True
+    assert [json.loads(text)["input"] for text in first_upstream.sent_text] == ["first"]
+    assert [json.loads(text)["input"] for text in second_upstream.sent_text] == ["second"]
+    assert [json.loads(text)["type"] for text in downstream.sent_text] == [
+        "response.created",
+        "response.completed",
+        "response.created",
+        "response.completed",
+    ]

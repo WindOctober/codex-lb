@@ -15,10 +15,11 @@ from app.core.crypto import TokenEncryptor
 from app.core.errors import openai_error
 from app.core.openai.codex_search import CodexSearchRequest, CodexSearchResponse
 from app.core.utils.request_id import ensure_request_id, get_request_id
-from app.db.models import Account, DashboardSettings, StickySessionKind
+from app.db.models import LEGACY_STICKY_TENANT_ID, Account, DashboardSettings, StickySessionKind
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy._service.affinity import _prompt_cache_affinity_key_for_values
 from app.modules.proxy._service.budget import _raise_proxy_budget_exhausted
+from app.modules.proxy._service.session_routing import _CodexEstablishedSessionRoute
 from app.modules.proxy._service.support import (
     _await_operation_before_hard_timeout,
     _close_tracked_background_tasks,
@@ -50,6 +51,14 @@ class _SearchRuntimeService(Protocol):
     _encryptor: TokenEncryptor
     _load_balancer: LoadBalancer
     _search_background_tasks: set[asyncio.Task[None]]
+
+    async def _resolve_established_codex_session_route(
+        self,
+        native_root_session_id: str,
+        *,
+        api_key: ApiKeyData | None,
+        request_deadline_at: float,
+    ) -> _CodexEstablishedSessionRoute | None: ...
 
     def _schedule_search_bookkeeping(
         self,
@@ -211,9 +220,17 @@ class _SearchRuntimeMixin:
             model=payload.model,
             api_key=api_key,
         )
+        session_route = await self._resolve_established_codex_session_route(
+            payload.id,
+            api_key=api_key,
+            request_deadline_at=deadline,
+        )
+        established_account_id = session_route.established_account_id if session_route is not None else None
 
         try:
-            for account_attempt in range(_SEARCH_MAX_ACCOUNT_ATTEMPTS):
+            upstream_attempts = 0
+            prefer_established_account = established_account_id is not None
+            while upstream_attempts < _SEARCH_MAX_ACCOUNT_ATTEMPTS:
                 selection = await self._select_account_with_budget_compatible(
                     deadline,
                     request_id=request_id,
@@ -225,11 +242,20 @@ class _SearchRuntimeMixin:
                     prefer_earlier_reset_accounts=dashboard_settings.prefer_earlier_reset_accounts,
                     routing_strategy=routing_strategy,
                     model=payload.model,
+                    account_ids=({established_account_id} if prefer_established_account else None),
                     exclude_account_ids=excluded_account_ids,
                     required_upstream_wire_api="codex",
+                    sticky_tenant_id=(
+                        session_route.tenant_id if session_route is not None else LEGACY_STICKY_TENANT_ID
+                    ),
+                    codex_session_policy_id=(session_route.session_policy_id if session_route is not None else None),
+                    codex_turn_risk_verdict=(session_route.turn_risk_verdict if session_route is not None else None),
                 )
                 account = selection.account
                 if account is None:
+                    if prefer_established_account:
+                        prefer_established_account = False
+                        continue
                     if last_error is not None:
                         raise last_error
                     log_error_code = selection.error_code or "no_accounts"
@@ -239,6 +265,8 @@ class _SearchRuntimeMixin:
                         openai_error(log_error_code, log_error_message),
                     )
 
+                prefer_established_account = False
+                upstream_attempts += 1
                 account_id_value = account.id
                 remaining_budget = self._remaining_budget_seconds_compatible(deadline)
                 if remaining_budget <= 0:
@@ -281,7 +309,7 @@ class _SearchRuntimeMixin:
                         ),
                     )
                     excluded_account_ids.add(account.id)
-                    if account_attempt + 1 < _SEARCH_MAX_ACCOUNT_ATTEMPTS:
+                    if upstream_attempts < _SEARCH_MAX_ACCOUNT_ATTEMPTS:
                         continue
                     raise last_error from exc
                 except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -301,7 +329,7 @@ class _SearchRuntimeMixin:
                         openai_error("upstream_unavailable", "Codex alpha search credential refresh failed"),
                     )
                     excluded_account_ids.add(account.id)
-                    if account_attempt + 1 < _SEARCH_MAX_ACCOUNT_ATTEMPTS:
+                    if upstream_attempts < _SEARCH_MAX_ACCOUNT_ATTEMPTS:
                         continue
                     raise last_error from exc
 
@@ -316,7 +344,7 @@ class _SearchRuntimeMixin:
                         ),
                     )
                     excluded_account_ids.add(account.id)
-                    if account_attempt + 1 < _SEARCH_MAX_ACCOUNT_ATTEMPTS:
+                    if upstream_attempts < _SEARCH_MAX_ACCOUNT_ATTEMPTS:
                         continue
                     raise last_error
 
@@ -453,7 +481,7 @@ class _SearchRuntimeMixin:
                         excluded_account_ids.add(account.id)
                         break
 
-                if account_attempt + 1 >= _SEARCH_MAX_ACCOUNT_ATTEMPTS and last_error is not None:
+                if upstream_attempts >= _SEARCH_MAX_ACCOUNT_ATTEMPTS and last_error is not None:
                     raise last_error
 
             if last_error is not None:

@@ -1750,8 +1750,9 @@ def test_backend_responses_websocket_masks_previous_response_not_found_and_recov
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, api_key, session_id, surface
+        del self, api_key, session_id, surface, strict_session_scope
         assert previous_response_id == "resp_ws_prev_anchor"
         return "acct_ws_prev_mask"
 
@@ -1914,8 +1915,9 @@ def test_backend_responses_websocket_masks_anonymous_previous_response_not_found
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, previous_response_id, api_key, session_id, surface
+        del self, previous_response_id, api_key, session_id, surface, strict_session_scope
         return None
 
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
@@ -2103,8 +2105,9 @@ def test_backend_responses_websocket_recovers_when_previous_response_not_found_m
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, api_key, session_id, surface
+        del self, api_key, session_id, surface, strict_session_scope
         assert previous_response_id == "resp_ws_prev_anchor"
         return "acct_ws_prev_nf_omitted_id"
 
@@ -2295,8 +2298,9 @@ def test_backend_responses_websocket_keeps_session_alive_after_foreign_previous_
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, api_key, session_id, surface
+        del self, api_key, session_id, surface, strict_session_scope
         assert previous_response_id == "resp_ws_prev_anchor"
         return "acct_ws_followup_prev_nf"
 
@@ -2533,8 +2537,9 @@ def test_backend_responses_websocket_keeps_session_alive_after_anonymous_prev_nf
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, api_key, session_id, surface
+        del self, api_key, session_id, surface, strict_session_scope
         assert previous_response_id == "resp_ws_prev_anchor"
         return "acct_ws_followup_prev_nf"
 
@@ -2809,8 +2814,9 @@ def test_backend_responses_websocket_matches_previous_response_error_to_anchor_w
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, api_key, session_id, surface
+        del self, api_key, session_id, surface, strict_session_scope
         assert previous_response_id in {"resp_ws_prev_anchor_a", "resp_ws_prev_anchor_b"}
         return "acct_ws_followup_prev_nf"
 
@@ -3038,8 +3044,9 @@ def test_backend_responses_websocket_masks_anonymous_previous_response_not_found
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, api_key, session_id, surface
+        del self, api_key, session_id, surface, strict_session_scope
         assert previous_response_id == "resp_ws_prev_anchor_shared"
         return "acct_ws_same_anchor"
 
@@ -4368,8 +4375,9 @@ def test_backend_responses_websocket_previous_response_usage_limit_returns_upstr
         api_key,
         session_id=None,
         surface,
+        strict_session_scope=False,
     ):
-        del self, previous_response_id, api_key, session_id, surface
+        del self, previous_response_id, api_key, session_id, surface, strict_session_scope
         return "acct_ws_proxy_owner"
 
     async def fake_connect_proxy_websocket(

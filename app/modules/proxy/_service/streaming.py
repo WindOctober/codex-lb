@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Protocol
 
 import aiohttp
@@ -14,6 +14,7 @@ from app.core.balancer import failover_decision
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
 from app.core.clients.proxy import (
     ProxyResponseError,
+    _is_native_codex_request,
 )
 from app.core.config.settings import Settings
 from app.core.crypto import TokenEncryptor
@@ -44,12 +45,17 @@ from app.modules.proxy._service.service_tier import (
     _payload_with_account_service_tier,
     _service_tier_from_event_payload,
 )
+from app.modules.proxy._service.session_routing import _CodexSessionRoute
 from app.modules.proxy._service.support import (
     _ACCOUNT_RECOVERY_RETRY_CODES,
     _MAX_TRANSIENT_SAME_ACCOUNT_RETRIES,
     _REQUEST_TRANSPORT_HTTP,
     _apply_usage_charges_to_settlement,
     _await_operation_before_hard_timeout,
+    _await_shielded_cleanup,
+    _DirectStreamLease,
+    _DirectStreamSuperseded,
+    _DirectStreamSupersessionKey,
     _event_type_from_payload,
     _is_account_neutral_error_code,
     _RetryableStreamError,
@@ -63,6 +69,7 @@ from app.modules.proxy._service.support import (
     _TransientStreamError,
     _usage_charge_from_response_usage,
 )
+from app.modules.proxy._service.transport_policy import _http_upstream_transport_override
 from app.modules.proxy._service.upstream_account import (
     _account_upstream_base_url,
     _account_upstream_wire_api,
@@ -87,9 +94,20 @@ logger = logging.getLogger("app.modules.proxy.service")
 
 _STREAM_MAX_ACCOUNT_ATTEMPTS = 3
 _STREAM_TERMINAL_LOG_TIMEOUT_SECONDS = 0.1
+_DIRECT_STREAM_SUPERSESSION_HANDOFF_SECONDS = 0.25
 _TRANSIENT_RETRY_CODES = frozenset({"server_error"})
 _TEXT_DELTA_EVENT_TYPES = frozenset({"response.output_text.delta", "response.refusal.delta"})
 _TEXT_DONE_CONTENT_PART_TYPES = frozenset({"output_text", "refusal"})
+_NATIVE_TERMINAL_TRANSPORT_CODES = frozenset(
+    {
+        "stream_idle_timeout",
+        "stream_incomplete",
+        "upstream_unavailable",
+        "upstream_connect_timeout",
+        "upstream_request_timeout",
+        "upstream_error",
+    }
+)
 
 
 def _resolve_upstream_stream_transport(upstream_stream_transport: str) -> str | None:
@@ -178,10 +196,73 @@ def _log_direct_sse_latency_breakdown(
 
 
 class _StreamingService(Protocol):
+    async def _resolve_codex_session_route(
+        self,
+        payload: ResponsesRequest,
+        headers: Mapping[str, str],
+        *,
+        codex_session_affinity: bool,
+        api_key: ApiKeyData | None,
+        request_deadline_at: float,
+        classify_new_user_turn: bool,
+        client_metadata: Mapping[str, JsonValue] | None = None,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _begin_codex_session_inference(
+        self,
+        route: _CodexSessionRoute | None,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _complete_codex_session_inference(
+        self,
+        *,
+        thread_activity_id: str | None,
+        turn_identity_key: str | None,
+        activity_generation: int | None,
+    ) -> None: ...
+
+    async def _persist_codex_cyber_policy_escalation(
+        self,
+        *,
+        session_policy_id: str | None,
+        error_code: str | None,
+    ) -> None: ...
+
     _encryptor: TokenEncryptor
     _load_balancer: LoadBalancer
     _repo_factory: ProxyRepoFactory
     _proxy_cleanup_tasks: set[asyncio.Task[None]]
+    _direct_stream_leases: dict[_DirectStreamSupersessionKey, _DirectStreamLease]
+    _direct_stream_lease_lock: anyio.Lock
+
+    async def _acquire_direct_stream_lease(
+        self,
+        route: _CodexSessionRoute | None,
+        *,
+        request_id: str,
+    ) -> _DirectStreamLease | None: ...
+
+    async def _await_direct_stream_handoff(
+        self,
+        lease: _DirectStreamLease | None,
+    ) -> None: ...
+
+    async def _release_direct_stream_lease(
+        self,
+        lease: _DirectStreamLease | None,
+    ) -> None: ...
+
+    async def _await_direct_stream_event(
+        self,
+        operation: Awaitable[str],
+        *,
+        timeout_seconds: float,
+        label: str,
+        lease: _DirectStreamLease | None,
+        late_result_cleanup: Callable[[str], Awaitable[None]] | None = None,
+        late_completion_cleanup: Callable[[], Awaitable[None]] | None = None,
+        on_detach: Callable[[], None] | None = None,
+    ) -> str: ...
 
     async def _close_direct_stream_iterator(
         self,
@@ -256,6 +337,7 @@ class _StreamingService(Protocol):
         api_key: ApiKeyData | None,
         session_id: str | None = None,
         surface: str,
+        strict_session_scope: bool = False,
     ) -> str | None: ...
 
     async def _ensure_fresh_with_budget(
@@ -396,11 +478,124 @@ class _StreamingService(Protocol):
         upstream_stream_transport: str | None,
         request_transport: str,
         preferred_account_id: str | None = None,
+        codex_session_policy_id: str | None = None,
         request_deadline_at: float,
+        direct_stream_lease: _DirectStreamLease | None = None,
     ) -> AsyncIterator[str]: ...
 
 
 class _StreamingMixin:
+    async def _acquire_direct_stream_lease(
+        self: _StreamingService,
+        route: _CodexSessionRoute | None,
+        *,
+        request_id: str,
+    ) -> _DirectStreamLease | None:
+        if route is None:
+            return None
+        key = _DirectStreamSupersessionKey(
+            session_policy_id=route.session_policy_id,
+            thread_identity_key=route.identity.thread_alias_key,
+            turn_identity_key=route.identity.turn_alias_key,
+        )
+        lease = _DirectStreamLease(key=key, request_id=request_id)
+        async with self._direct_stream_lease_lock:
+            predecessor = self._direct_stream_leases.get(key)
+            if predecessor is not None:
+                lease.predecessor_released = predecessor.released
+                predecessor.supersede(request_id=request_id)
+            self._direct_stream_leases[key] = lease
+        return lease
+
+    async def _await_direct_stream_handoff(
+        self: _StreamingService,
+        lease: _DirectStreamLease | None,
+    ) -> None:
+        if lease is None or lease.predecessor_released is None:
+            return
+        try:
+            await asyncio.wait_for(
+                lease.predecessor_released.wait(),
+                timeout=_DIRECT_STREAM_SUPERSESSION_HANDOFF_SECONDS,
+            )
+        except TimeoutError:
+            logger.debug(
+                "Continuing after bounded direct stream supersession handoff request_id=%s",
+                lease.request_id,
+            )
+
+    async def _release_direct_stream_lease(
+        self: _StreamingService,
+        lease: _DirectStreamLease | None,
+    ) -> None:
+        if lease is None:
+            return
+        try:
+            async with self._direct_stream_lease_lock:
+                if self._direct_stream_leases.get(lease.key) is lease:
+                    self._direct_stream_leases.pop(lease.key, None)
+        finally:
+            lease.released.set()
+
+    async def _await_direct_stream_event(
+        self: _StreamingService,
+        operation: Awaitable[str],
+        *,
+        timeout_seconds: float,
+        label: str,
+        lease: _DirectStreamLease | None,
+        late_result_cleanup: Callable[[str], Awaitable[None]] | None = None,
+        late_completion_cleanup: Callable[[], Awaitable[None]] | None = None,
+        on_detach: Callable[[], None] | None = None,
+    ) -> str:
+        if lease is None:
+            return await _await_operation_before_hard_timeout(
+                operation,
+                timeout_seconds=timeout_seconds,
+                tasks=self._proxy_cleanup_tasks,
+                label=label,
+                late_result_cleanup=late_result_cleanup,
+                late_completion_cleanup=late_completion_cleanup,
+                on_detach=on_detach,
+            )
+
+        upstream_wait = asyncio.create_task(
+            _await_operation_before_hard_timeout(
+                operation,
+                timeout_seconds=timeout_seconds,
+                tasks=self._proxy_cleanup_tasks,
+                label=label,
+                late_result_cleanup=late_result_cleanup,
+                late_completion_cleanup=late_completion_cleanup,
+                on_detach=on_detach,
+            ),
+            name=f"direct-stream-event-{lease.request_id}",
+        )
+        superseded_wait = asyncio.create_task(
+            lease.superseded.wait(),
+            name=f"direct-stream-supersession-{lease.request_id}",
+        )
+
+        async def settle_waiters() -> None:
+            for task in (upstream_wait, superseded_wait):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(upstream_wait, superseded_wait, return_exceptions=True)
+
+        try:
+            done, _pending = await asyncio.wait(
+                {upstream_wait, superseded_wait},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if upstream_wait in done:
+                return upstream_wait.result()
+            raise _DirectStreamSuperseded
+        finally:
+            await _await_shielded_cleanup(
+                settle_waiters(),
+                label=f"direct stream event race cleanup request_id={lease.request_id}",
+            )
+
     async def _close_direct_stream_iterator(
         self: _StreamingService,
         stream: AsyncIterator[str],
@@ -626,15 +821,13 @@ class _StreamingMixin:
             except Exception:
                 if _stream_settlement_has_authoritative_usage(target):
                     logger.error(
-                        "Authoritative terminal stream settlement interrupted; reservation retained "
-                        "request_id=%s",
+                        "Authoritative terminal stream settlement interrupted; reservation retained request_id=%s",
                         request_id,
                         exc_info=True,
                     )
                 else:
                     logger.warning(
-                        "Terminal stream reservation settlement failed; retrying conditional release "
-                        "request_id=%s",
+                        "Terminal stream reservation settlement failed; retrying conditional release request_id=%s",
                         request_id,
                         exc_info=True,
                     )
@@ -732,7 +925,39 @@ class _StreamingMixin:
             return
         prefer_earlier_reset = settings.prefer_earlier_reset_accounts
         upstream_stream_transport = _resolve_upstream_stream_transport(settings.upstream_stream_transport)
+        if request_transport == _REQUEST_TRANSPORT_HTTP:
+            upstream_stream_transport = _http_upstream_transport_override(headers, settings, base_settings)
         had_prompt_cache_key = _prompt_cache_key_from_request_model(payload) is not None
+        try:
+            session_route = await self._resolve_codex_session_route(
+                payload,
+                headers,
+                codex_session_affinity=codex_session_affinity,
+                api_key=api_key,
+                request_deadline_at=deadline,
+                classify_new_user_turn=True,
+            )
+        except ProxyResponseError as exc:
+            transfer_local_terminal_release_ownership()
+            if propagate_http_errors:
+                raise
+            error = _parse_openai_error(exc.payload)
+            yield format_sse_event(
+                response_failed_event(
+                    _normalize_error_code(error.code if error else None, error.type if error else None),
+                    error.message if error and error.message else "Codex session policy rejected the request.",
+                    error_type=(error.type or "server_error") if error else "server_error",
+                    response_id=request_id,
+                )
+            )
+            return
+        except BaseException:
+            # Session-policy resolution happens before the main streaming
+            # ownership guard below.  A cancelled classifier/route lookup must
+            # still transfer this request's reservation to the shielded local
+            # release task before cancellation leaves the generator.
+            transfer_local_terminal_release_ownership()
+            raise
         affinity = _sticky_key_for_responses_request(
             payload,
             headers,
@@ -742,6 +967,14 @@ class _StreamingMixin:
             sticky_threads_enabled=settings.sticky_threads_enabled,
             settings=base_settings,
             api_key=api_key,
+            session_identity=session_route.identity if session_route is not None else None,
+            session_policy_id=session_route.session_policy_id if session_route is not None else None,
+            turn_risk_verdict=(
+                session_route.turn_risk_verdict.value
+                if session_route is not None and session_route.turn_risk_verdict is not None
+                else None
+            ),
+            session_routing_class=(session_route.routing_class.value if session_route is not None else None),
         )
         sticky_key_source = "none"
         if affinity.kind == StickySessionKind.CODEX_SESSION:
@@ -815,7 +1048,34 @@ class _StreamingMixin:
                 label=f"terminal stream reservation settlement request_id={request_id}",
             )
 
+        direct_stream_lease = await self._acquire_direct_stream_lease(
+            session_route,
+            request_id=request_id,
+        )
         try:
+            await self._await_direct_stream_handoff(direct_stream_lease)
+            if direct_stream_lease is not None and direct_stream_lease.superseded.is_set():
+                transfer_local_terminal_release_ownership()
+                self._schedule_terminal_stream_log_before_deadline(
+                    deadline=deadline,
+                    account_id=None,
+                    api_key=api_key,
+                    request_id=request_id,
+                    payload=payload,
+                    start=start,
+                    error_code="request_superseded",
+                    error_message="A newer request replaced this Codex turn request.",
+                    request_transport=request_transport,
+                )
+                yield format_sse_event(
+                    response_failed_event(
+                        "request_superseded",
+                        "A newer request replaced this Codex turn request.",
+                        response_id=request_id,
+                    )
+                )
+                return
+            session_route = await self._begin_codex_session_inference(session_route)
             if payload.previous_response_id is not None:
                 owner_lookup_remaining = self._remaining_budget_seconds_compatible(deadline)
                 if owner_lookup_remaining <= 0:
@@ -825,8 +1085,12 @@ class _StreamingMixin:
                         self._resolve_websocket_previous_response_owner(
                             previous_response_id=payload.previous_response_id,
                             api_key=api_key,
-                            session_id=_owner_lookup_session_id_from_headers(headers),
+                            session_id=(affinity.session_policy_id or _owner_lookup_session_id_from_headers(headers)),
                             surface="http_stream",
+                            strict_session_scope=(
+                                affinity.session_policy_id is not None
+                                and affinity.session_routing_class != "unestablished"
+                            ),
                         ),
                         timeout_seconds=owner_lookup_remaining,
                         tasks=self._proxy_cleanup_tasks,
@@ -867,6 +1131,7 @@ class _StreamingMixin:
                         api_key=api_key,
                         sticky_key=affinity.key,
                         sticky_kind=affinity.kind,
+                        legacy_sticky_key=affinity.legacy_sticky_key,
                         reallocate_sticky=affinity.reallocate_sticky,
                         sticky_max_age_seconds=affinity.max_age_seconds,
                         prefer_earlier_reset_accounts=prefer_earlier_reset,
@@ -875,6 +1140,9 @@ class _StreamingMixin:
                         exclude_account_ids=excluded_account_ids,
                         preferred_account_id=preferred_account_id,
                         required_upstream_wire_api=affinity.required_upstream_wire_api,
+                        sticky_tenant_id=affinity.tenant_id,
+                        codex_session_policy_id=affinity.session_policy_id,
+                        codex_turn_risk_verdict=affinity.turn_risk_verdict,
                     )
                 except ProxyResponseError as exc:
                     error = _parse_openai_error(exc.payload)
@@ -1118,7 +1386,9 @@ class _StreamingMixin:
                                 upstream_stream_transport=upstream_stream_transport,
                                 request_transport=request_transport,
                                 preferred_account_id=preferred_account_id,
+                                codex_session_policy_id=affinity.session_policy_id,
                                 request_deadline_at=deadline,
+                                direct_stream_lease=direct_stream_lease,
                             )
                             try:
                                 async for line in child_stream:
@@ -1352,7 +1622,9 @@ class _StreamingMixin:
                                 suppress_text_done_events=suppress_text_done_events,
                                 upstream_stream_transport=upstream_stream_transport,
                                 request_transport=request_transport,
+                                codex_session_policy_id=affinity.session_policy_id,
                                 request_deadline_at=deadline,
+                                direct_stream_lease=direct_stream_lease,
                             )
                             try:
                                 async for line in child_stream:
@@ -1483,9 +1755,25 @@ class _StreamingMixin:
                     request_transport=request_transport,
                 )
         finally:
-            schedule_terminal_finalization()
-            if not settled and api_key is not None and api_key_reservation is not None:
-                transfer_local_terminal_release_ownership()
+            try:
+                if direct_stream_lease is None or not direct_stream_lease.superseded.is_set():
+                    await self._complete_codex_session_inference(
+                        thread_activity_id=(session_route.thread_activity_id if session_route is not None else None),
+                        turn_identity_key=(
+                            session_route.identity.turn_alias_key if session_route is not None else None
+                        ),
+                        activity_generation=(
+                            session_route.thread_activity_generation if session_route is not None else None
+                        ),
+                    )
+                schedule_terminal_finalization()
+                if not settled and api_key is not None and api_key_reservation is not None:
+                    transfer_local_terminal_release_ownership()
+            finally:
+                await _await_shielded_cleanup(
+                    self._release_direct_stream_lease(direct_stream_lease),
+                    label=f"direct stream lease release request_id={request_id}",
+                )
 
     async def _stream_once(
         self: _StreamingService,
@@ -1503,7 +1791,9 @@ class _StreamingMixin:
         upstream_stream_transport: str | None,
         request_transport: str,
         preferred_account_id: str | None = None,
+        codex_session_policy_id: str | None = None,
         request_deadline_at: float,
+        direct_stream_lease: _DirectStreamLease | None = None,
     ) -> AsyncIterator[str]:
         account_id_value = account.id
         effective_payload = _payload_with_account_service_tier(payload, account, api_key=api_key)
@@ -1516,7 +1806,7 @@ class _StreamingMixin:
         service_tier = requested_service_tier
         actual_service_tier: str | None = None
         reasoning_effort = effective_payload.reasoning.effort if effective_payload.reasoning else None
-        session_id = _owner_lookup_session_id_from_headers(headers)
+        session_id = codex_session_policy_id or _owner_lookup_session_id_from_headers(headers)
         start = time.monotonic()
         status = "success"
         error_code = None
@@ -1533,6 +1823,8 @@ class _StreamingMixin:
         direct_upstream_first_event_type: str | None = None
         stream: AsyncIterator[str] | None = None
         stream_iterator_detached = False
+        terminal_seen = False
+        stream_ended_without_terminal = False
 
         def mark_stream_iterator_detached() -> None:
             nonlocal stream_iterator_detached
@@ -1565,6 +1857,8 @@ class _StreamingMixin:
             return late_settlement
 
         try:
+            if direct_stream_lease is not None and direct_stream_lease.superseded.is_set():
+                raise _DirectStreamSuperseded
             direct_admission_wait_started_at = time.monotonic()
             admission_remaining = self._remaining_budget_seconds_compatible(request_deadline_at)
             if admission_remaining <= 0:
@@ -1622,11 +1916,11 @@ class _StreamingMixin:
                         late_first_event_reconciliation.set_result(late_terminal_settlement(line))
 
                 try:
-                    first = await _await_operation_before_hard_timeout(
+                    first = await self._await_direct_stream_event(
                         iterator.__anext__(),
                         timeout_seconds=first_event_remaining,
-                        tasks=self._proxy_cleanup_tasks,
                         label=f"direct Responses first event request_id={request_id}",
+                        lease=direct_stream_lease,
                         late_result_cleanup=capture_late_first_event,
                         late_completion_cleanup=close_late_first_event,
                         on_detach=mark_first_event_detached,
@@ -1636,12 +1930,22 @@ class _StreamingMixin:
                     _raise_proxy_budget_exhausted()
             except StopAsyncIteration:
                 response_create_lease.release()
+                stream_ended_without_terminal = True
                 return
             direct_upstream_first_event_at = time.monotonic()
             response_create_lease.release()
             first_payload = parse_sse_data_json(first)
             event = parse_sse_event(first)
             event_type = _event_type_from_payload(event, first_payload)
+            if event is not None and event.response is not None and event.response.id:
+                response_id = event.response.id
+            if event is not None and event.type in {
+                "response.completed",
+                "response.failed",
+                "response.incomplete",
+                "error",
+            }:
+                terminal_seen = True
             direct_upstream_first_event_type = event_type
             event_service_tier = _service_tier_from_event_payload(first_payload)
             if event_service_tier is not None:
@@ -1655,14 +1959,13 @@ class _StreamingMixin:
                     usage = response.usage if response else None
                 else:
                     error = event.error
-                response_id = (
-                    event.response.id
-                    if event.type == "response.failed" and event.response and event.response.id
-                    else request_id
-                )
                 code = _normalize_error_code(
                     error.code if error else None,
                     error.type if error else None,
+                )
+                await self._persist_codex_cyber_policy_escalation(
+                    session_policy_id=codex_session_policy_id,
+                    error_code=code,
                 )
                 rewritten_error = self._rewrite_previous_response_stream_error_compatible(
                     previous_response_id=effective_payload.previous_response_id,
@@ -1695,6 +1998,16 @@ class _StreamingMixin:
                     error_code = code
                     error_message = error.message if error else None
                     settlement.account_health_error = _should_penalize_stream_error(code)
+                    if (
+                        request_transport == _REQUEST_TRANSPORT_HTTP
+                        and _is_native_codex_request(headers)
+                        and code in _NATIVE_TERMINAL_TRANSPORT_CODES
+                    ):
+                        # Submission may have reached upstream. Let the native
+                        # client own recovery rather than replaying invisibly.
+                        allow_retry = False
+                        allow_transient_retry = False
+                        settlement.account_health_error = False
                     if allow_transient_retry and code in _TRANSIENT_RETRY_CODES:
                         raise _TransientStreamError(code, settlement.error)
                     if allow_retry and (
@@ -1758,11 +2071,16 @@ class _StreamingMixin:
                 raise terminal_stream_error
 
             async def hard_bounded_remaining_events() -> AsyncIterator[str]:
-                nonlocal stream_iterator_detached
+                nonlocal error_code, error_message, status, stream_ended_without_terminal, stream_iterator_detached
 
                 while True:
                     event_remaining = self._remaining_budget_seconds_compatible(request_deadline_at)
                     if event_remaining <= 0:
+                        status = "error"
+                        error_code = "upstream_request_timeout"
+                        error_message = "Proxy request budget exhausted"
+                        settlement.record_success = False
+                        settlement.account_health_error = False
                         yield format_sse_event(_proxy_request_timeout_event(request_id))
                         return
                     late_event_reconciliation: asyncio.Future[_StreamSettlement | None] = (
@@ -1786,19 +2104,25 @@ class _StreamingMixin:
                         )
 
                     try:
-                        yield await _await_operation_before_hard_timeout(
+                        yield await self._await_direct_stream_event(
                             iterator.__anext__(),
                             timeout_seconds=event_remaining,
-                            tasks=self._proxy_cleanup_tasks,
                             label=f"direct Responses event request_id={request_id}",
+                            lease=direct_stream_lease,
                             late_result_cleanup=capture_late_stream_event,
                             late_completion_cleanup=close_late_stream_event,
                             on_detach=mark_stream_event_detached,
                         )
                     except StopAsyncIteration:
+                        stream_ended_without_terminal = True
                         return
                     except TimeoutError:
                         stream_iterator_detached = True
+                        status = "error"
+                        error_code = "upstream_request_timeout"
+                        error_message = "Proxy request budget exhausted"
+                        settlement.record_success = False
+                        settlement.account_health_error = False
                         yield format_sse_event(_proxy_request_timeout_event(request_id))
                         return
 
@@ -1806,6 +2130,15 @@ class _StreamingMixin:
                 event_payload = parse_sse_data_json(line)
                 event = parse_sse_event(line)
                 event_type = _event_type_from_payload(event, event_payload)
+                if event is not None and event.response is not None and event.response.id:
+                    response_id = event.response.id
+                if event is not None and event.type in {
+                    "response.completed",
+                    "response.failed",
+                    "response.incomplete",
+                    "error",
+                }:
+                    terminal_seen = True
                 event_service_tier = _service_tier_from_event_payload(event_payload)
                 if event_service_tier is not None:
                     actual_service_tier = event_service_tier
@@ -1834,6 +2167,10 @@ class _StreamingMixin:
                             error.code if error else None,
                             error.type if error else None,
                         )
+                        await self._persist_codex_cyber_policy_escalation(
+                            session_policy_id=codex_session_policy_id,
+                            error_code=raw_error_code,
+                        )
                         rewritten_error = self._rewrite_previous_response_stream_error_compatible(
                             previous_response_id=effective_payload.previous_response_id,
                             preferred_account_id=preferred_account_id,
@@ -1843,11 +2180,6 @@ class _StreamingMixin:
                             error_param=error.param if error else None,
                         )
                         if rewritten_error is not None:
-                            response_id = (
-                                event.response.id
-                                if event_type == "response.failed" and event.response and event.response.id
-                                else request_id
-                            )
                             rewritten_code, rewritten_message, upstream_error_code = rewritten_error
                             if upstream_error_code is not None:
                                 self._classify_and_schedule_stream_error(
@@ -1899,16 +2231,50 @@ class _StreamingMixin:
                         request_transport=request_transport,
                     )
                 yield line
+        except _DirectStreamSuperseded:
+            if terminal_seen:
+                return
+            status = "error"
+            error_code = "request_superseded"
+            error_message = "A newer request replaced this Codex turn request."
+            terminal_seen = True
+            settlement.record_success = False
+            settlement.account_health_error = False
+            yield format_sse_event(
+                response_failed_event(
+                    error_code,
+                    error_message,
+                    response_id=response_id,
+                )
+            )
+            return
+        except (asyncio.CancelledError, GeneratorExit):
+            if not terminal_seen:
+                status = "error"
+                if direct_stream_lease is not None and direct_stream_lease.superseded.is_set():
+                    error_code = "request_superseded"
+                    error_message = "A newer request replaced this Codex turn request."
+                else:
+                    error_code = "downstream_cancelled"
+                    error_message = "The downstream closed before the upstream response completed."
+                settlement.record_success = False
+                settlement.account_health_error = False
+            raise
         except ProxyResponseError as exc:
             response_create_lease.release()
             error = _parse_openai_error(exc.payload)
+            upstream_error_code = _normalize_error_code(
+                error.code if error else None,
+                error.type if error else None,
+            )
+            await self._persist_codex_cyber_policy_escalation(
+                session_policy_id=codex_session_policy_id,
+                error_code=upstream_error_code,
+            )
             rewritten_error = self._rewrite_previous_response_stream_error_compatible(
                 previous_response_id=effective_payload.previous_response_id,
                 preferred_account_id=preferred_account_id,
-                error_code=_normalize_error_code(
-                    error.code if error else None,
-                    error.type if error else None,
-                ),
+                error_code=upstream_error_code,
                 error_type=error.type if error else None,
                 error_message=error.message if error else None,
                 error_param=error.param if error else None,
@@ -1942,8 +2308,39 @@ class _StreamingMixin:
             settlement.record_success = False
             settlement.account_health_error = _should_penalize_stream_error(error_code)
             raise
+        except Exception:
+            if not terminal_seen and status == "success":
+                status = "error"
+                error_code = "upstream_error"
+                error_message = "The upstream stream failed before a terminal event."
+                settlement.record_success = False
+                settlement.account_health_error = True
+                settlement.error = {"message": error_message}
+            raise
         finally:
+            if not terminal_seen and status == "success":
+                status = "error"
+                if stream_ended_without_terminal:
+                    error_code = "stream_incomplete"
+                    error_message = "Upstream closed the stream before a terminal event."
+                    settlement.account_health_error = True
+                    settlement.error = {"message": error_message}
+                elif direct_stream_lease is not None and direct_stream_lease.superseded.is_set():
+                    error_code = "request_superseded"
+                    error_message = "A newer request replaced this Codex turn request."
+                    settlement.account_health_error = False
+                else:
+                    error_code = "downstream_cancelled"
+                    error_message = "The downstream closed before the upstream response completed."
+                    settlement.account_health_error = False
+                settlement.record_success = False
             response_create_lease.release()
+            if (
+                request_transport == _REQUEST_TRANSPORT_HTTP
+                and _is_native_codex_request(headers)
+                and error_code in _NATIVE_TERMINAL_TRANSPORT_CODES
+            ):
+                settlement.account_health_error = False
             if stream is not None and not stream_iterator_detached:
                 await self._close_direct_stream_iterator(
                     stream,

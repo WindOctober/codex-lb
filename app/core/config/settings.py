@@ -149,7 +149,7 @@ class Settings(BaseSettings):
     codex_search_account_attempt_timeout_seconds: float = Field(default=600.0, gt=0)
     http_responses_stream_request_budget_seconds: float = Field(default=7200.0, gt=0)
     compact_request_budget_seconds: float = Field(default=75.0, gt=0)
-    stream_idle_timeout_seconds: float = 7200.0
+    stream_idle_timeout_seconds: float = Field(default=7200.0, gt=0)
     proxy_downstream_websocket_idle_timeout_seconds: float = Field(default=120.0, gt=0)
     # Applies to both upstream SSE event buffering and upstream websocket message
     # frames. Keep the default aligned with the common 16 MiB websocket ceiling so
@@ -173,12 +173,23 @@ class Settings(BaseSettings):
     usage_refresh_interval_seconds: int = Field(default=60, gt=0)
     openai_cache_affinity_max_age_seconds: int = Field(default=1800, gt=0)
     openai_prompt_cache_key_derivation_enabled: bool = True
+    codex_session_risk_routing_enabled: bool = False
+    codex_session_kyc_routing_enabled: bool = True
+    codex_session_risk_classifier_enabled: bool = True
+    codex_session_risk_classifier_model: str = Field(default="gpt-5.6-sol", min_length=1)
+    codex_session_risk_classifier_timeout_seconds: float = Field(default=45.0, gt=0.0)
+    codex_session_risk_classifier_lease_seconds: float = Field(default=60.0, gt=0.0)
+    codex_session_risk_classifier_poll_seconds: float = Field(default=0.05, gt=0.0)
+    codex_session_risk_classifier_max_input_chars: int = Field(default=65_536, gt=0)
+    codex_session_risk_classifier_max_attempts: int = Field(default=2, ge=1, le=4)
+    codex_session_anonymous_tenant_scope: str = Field(default="deployment-local", min_length=1)
+    codex_session_activity_recent_seconds: float = Field(default=600.0, gt=0.0)
     http_responses_session_bridge_enabled: bool = True
     http_responses_session_bridge_request_budget_seconds: float = Field(default=7200.0, gt=0)
     http_responses_session_bridge_idle_ttl_seconds: float = Field(default=120.0, gt=0)
     http_responses_session_bridge_codex_idle_ttl_seconds: float = Field(default=900.0, gt=0)
     http_responses_session_bridge_codex_prewarm_enabled: bool = False
-    http_responses_session_bridge_response_created_timeout_seconds: float = Field(default=120.0, gt=0)
+    http_responses_session_bridge_response_created_timeout_seconds: float | None = Field(default=None, gt=0)
     http_responses_session_bridge_max_sessions: int = Field(default=0, ge=0)
     http_responses_session_bridge_queue_limit: int = Field(default=0, ge=0)
     http_responses_session_bridge_soft_shard_pending_limit: int = Field(default=1, ge=1)
@@ -254,10 +265,10 @@ class Settings(BaseSettings):
     soft_drain_enabled: bool = True
     deterministic_failover_enabled: bool = True
     drain_primary_threshold_pct: float = 85.0
-    drain_secondary_threshold_pct: float = 90.0
     drain_error_window_seconds: float = 60.0
     drain_error_count_threshold: int = 2
     probe_quiet_seconds: float = 60.0
+    probe_interval_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     probe_success_streak_required: int = 3
 
     # Backpressure
@@ -431,6 +442,16 @@ class Settings(BaseSettings):
         if self.codex_search_account_attempt_timeout_seconds >= self.codex_search_request_budget_seconds:
             raise ValueError(
                 "codex_search_account_attempt_timeout_seconds must be less than codex_search_request_budget_seconds"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_codex_session_classifier_lease(self) -> "Settings":
+        minimum_lease_seconds = self.codex_session_risk_classifier_timeout_seconds + 5.0
+        if self.codex_session_risk_classifier_lease_seconds < minimum_lease_seconds:
+            raise ValueError(
+                "codex_session_risk_classifier_lease_seconds must be at least five seconds "
+                "longer than codex_session_risk_classifier_timeout_seconds"
             )
         return self
 

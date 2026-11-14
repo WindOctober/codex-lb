@@ -740,8 +740,7 @@ async def test_backend_codex_alpha_search_forwards_typed_request(async_client, m
     )
     assert sticky.status_code == 200
     assert any(
-        entry["key"] == expected_sticky_key and entry["kind"] == "prompt_cache"
-        for entry in sticky.json()["entries"]
+        entry["key"] == expected_sticky_key and entry["kind"] == "prompt_cache" for entry in sticky.json()["entries"]
     )
     legacy_sticky = await async_client.get(
         "/api/sticky-sessions",
@@ -749,6 +748,82 @@ async def test_backend_codex_alpha_search_forwards_typed_request(async_client, m
     )
     assert legacy_sticky.status_code == 200
     assert not any(entry["key"] == "thread-alpha-search" for entry in legacy_sticky.json()["entries"])
+
+
+@pytest.mark.asyncio
+async def test_backend_codex_alpha_search_inherits_headerless_root_session_policy(
+    async_client,
+    monkeypatch,
+    request,
+):
+    raw_account_id = "acc_alpha_search_session_policy"
+    email = "alpha-search-session-policy@example.com"
+    await _import_account(async_client, raw_account_id, email)
+    accounts = (await async_client.get("/api/accounts")).json()["accounts"]
+    account_id = next(account["accountId"] for account in accounts if account["email"] == email)
+    update_account = await async_client.patch(
+        f"/api/accounts/{account_id}",
+        json={"configuredPriority": 100, "kycEnabled": True},
+    )
+    assert update_account.status_code == 200
+
+    monkeypatch.setenv("CODEX_LB_CODEX_SESSION_RISK_ROUTING_ENABLED", "true")
+    monkeypatch.setenv("CODEX_LB_CODEX_SESSION_RISK_CLASSIFIER_ENABLED", "false")
+    monkeypatch.setenv("CODEX_LB_CODEX_SESSION_ANONYMOUS_TENANT_SCOPE", "alpha-search-test")
+    get_settings.cache_clear()
+    request.addfinalizer(get_settings.cache_clear)
+
+    root_session_id = "019f6333-70eb-7e62-b5bc-c6ad7eaea812"
+    turn_id = "019f6766-a4c8-78a0-83d9-9418ace76f4e"
+    parent_account_id: str | None = None
+    search_account_id: str | None = None
+
+    async def fake_stream(payload, headers, access_token, selected_account_id, **kwargs):
+        del payload, headers, access_token, kwargs
+        nonlocal parent_account_id
+        parent_account_id = selected_account_id
+        yield _completed_event("resp_alpha_search_session_parent")
+
+    async def fake_search(payload, headers, access_token, selected_account_id, **kwargs):
+        del payload, headers, access_token, kwargs
+        nonlocal search_account_id
+        search_account_id = selected_account_id
+        return CodexSearchResponse(output="session-bound search result")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module, "core_search_codex", fake_search)
+    metadata = json.dumps(
+        {
+            "session_id": root_session_id,
+            "thread_id": root_session_id,
+            "turn_id": turn_id,
+            "thread_source": "user",
+        }
+    )
+    parent = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.2", "input": "Establish the parent session."},
+        headers={
+            "Session-Id": root_session_id,
+            "Thread-Id": root_session_id,
+            "X-Codex-Turn-Metadata": metadata,
+        },
+    )
+    assert parent.status_code == 200
+    assert parent_account_id is not None
+
+    search = await async_client.post(
+        "/backend-api/codex/alpha/search",
+        json={
+            "id": root_session_id,
+            "model": "gpt-5.2",
+            "commands": {"search_query": [{"q": "OpenAI documentation"}]},
+        },
+    )
+
+    assert search.status_code == 200
+    assert search.json()["output"] == "session-bound search result"
+    assert search_account_id == parent_account_id
 
 
 @pytest.mark.asyncio

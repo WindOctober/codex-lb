@@ -128,17 +128,6 @@ class _ContinuityRuntimeMixin:
                 next(iter(self._websocket_previous_response_account_index))
             )
 
-    def _remember_websocket_previous_response_owner_miss(
-        self: _ContinuityRuntimeService,
-        *,
-        previous_response_id: str | None,
-        api_key_id: str | None,
-        request_cache_scope: str | None,
-    ) -> None:
-        del previous_response_id, api_key_id, request_cache_scope
-        # Negative caching caused stale misses under concurrent sessions.
-        return None
-
     async def _resolve_websocket_previous_response_owner(
         self: _ContinuityRuntimeService,
         *,
@@ -146,6 +135,7 @@ class _ContinuityRuntimeMixin:
         api_key: ApiKeyData | None,
         session_id: str | None = None,
         surface: str,
+        strict_session_scope: bool = False,
     ) -> str | None:
         if previous_response_id is None:
             return None
@@ -167,16 +157,24 @@ class _ContinuityRuntimeMixin:
             return cached_account_id
         fallback_account_id = (
             self._websocket_previous_response_account_index.get((response_id, api_key_id, None))
-            if session_id_value is not None
+            if session_id_value is not None and not strict_session_scope
             else None
         )
         try:
             async with self._repo_factory() as repos:
-                account_id = await repos.request_logs.find_latest_account_id_for_response_id(
-                    response_id=response_id,
-                    api_key_id=api_key_id,
-                    session_id=session_id_value,
-                )
+                if strict_session_scope:
+                    account_id = await repos.request_logs.find_latest_account_id_for_response_id(
+                        response_id=response_id,
+                        api_key_id=api_key_id,
+                        session_id=session_id_value,
+                        strict_session_scope=True,
+                    )
+                else:
+                    account_id = await repos.request_logs.find_latest_account_id_for_response_id(
+                        response_id=response_id,
+                        api_key_id=api_key_id,
+                        session_id=session_id_value,
+                    )
         except Exception as exc:
             if fallback_account_id is not None:
                 self._record_continuity_owner_resolution_compatible(

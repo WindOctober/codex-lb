@@ -20,6 +20,7 @@ from app.core.utils.time import utcnow
 from app.db.models import (
     ACCOUNT_PROVIDER_API_KEY,
     ACCOUNT_PROVIDER_OPENAI_OAUTH,
+    LEGACY_STICKY_TENANT_ID,
     Account,
     AccountGroupMembership,
     AccountStatus,
@@ -32,6 +33,7 @@ from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.proxy.load_balancer import (
     ADDITIONAL_QUOTA_DATA_UNAVAILABLE,
+    KYC_ROUTE_UNAVAILABLE,
     NO_ADDITIONAL_QUOTA_ELIGIBLE_ACCOUNTS,
     NO_PLAN_SUPPORT_FOR_MODEL,
     UPSTREAM_CAPABILITY_UNAVAILABLE,
@@ -39,6 +41,7 @@ from app.modules.proxy.load_balancer import (
     RuntimeState,
     _build_states,
     _filter_accounts_for_allowed_groups,
+    _filter_accounts_for_kyc_requirement,
     _select_account_preferring_budget_safe,
 )
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -141,6 +144,18 @@ def test_filter_accounts_for_allowed_groups_tracks_plan_changes_for_builtin_plus
 
     assert _filter_accounts_for_allowed_groups([account], frozenset({"plus"})) == []
     assert _filter_accounts_for_allowed_groups([account], frozenset({"general"})) == [account]
+
+
+def test_filter_accounts_for_kyc_requirement_is_explicit_not_plan_group_based() -> None:
+    non_kyc_pro = _make_account("non-kyc-pro")
+    non_kyc_pro.plan_type = "pro"
+    kyc_free = _make_account("kyc-free")
+    kyc_free.plan_type = "free"
+    kyc_free.kyc_enabled = True
+
+    assert _filter_accounts_for_kyc_requirement([non_kyc_pro, kyc_free], "required") == [kyc_free]
+    assert _filter_accounts_for_kyc_requirement([non_kyc_pro, kyc_free], "forbidden") == [non_kyc_pro]
+    assert _filter_accounts_for_kyc_requirement([non_kyc_pro, kyc_free], "any") == [non_kyc_pro, kyc_free]
 
 
 def test_high_waterline_selection_prefers_account_above_average_remaining() -> None:
@@ -511,19 +526,41 @@ class StubStickySessionsRepository(StickySessionsRepository):
         key: str,
         *,
         kind: StickySessionKind,
+        tenant_id: str = LEGACY_STICKY_TENANT_ID,
         max_age_seconds: int | None = None,
     ) -> str | None:
+        del tenant_id
         return None
 
-    async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> StickySession:
-        return self._build_row(key, account_id, kind)
+    async def upsert(
+        self,
+        key: str,
+        account_id: str,
+        *,
+        kind: StickySessionKind,
+        tenant_id: str = LEGACY_STICKY_TENANT_ID,
+    ) -> StickySession:
+        return self._build_row(key, account_id, kind, tenant_id=tenant_id)
 
-    async def delete(self, key: str, *, kind: StickySessionKind | None = None) -> bool:
+    async def delete(
+        self,
+        key: str,
+        *,
+        kind: StickySessionKind | None = None,
+        tenant_id: str = LEGACY_STICKY_TENANT_ID,
+    ) -> bool:
+        del tenant_id
         return False
 
     @staticmethod
-    def _build_row(key: str, account_id: str, kind: StickySessionKind) -> StickySession:
-        return StickySession(key=key, account_id=account_id, kind=kind)
+    def _build_row(
+        key: str,
+        account_id: str,
+        kind: StickySessionKind,
+        *,
+        tenant_id: str = LEGACY_STICKY_TENANT_ID,
+    ) -> StickySession:
+        return StickySession(tenant_id=tenant_id, key=key, account_id=account_id, kind=kind)
 
 
 class StubRequestLogsRepository(RequestLogsRepository):
@@ -670,6 +707,65 @@ async def test_select_account_reads_cached_usage_once_per_window() -> None:
 
 
 @pytest.mark.asyncio
+async def test_load_balancer_required_kyc_filters_before_routing_strategy() -> None:
+    non_kyc = _make_account("non-kyc")
+    kyc = _make_account("kyc")
+    kyc.kyc_enabled = True
+    accounts_repo = StubAccountsRepository([non_kyc, kyc])
+    balancer = LoadBalancer(
+        lambda: _repo_factory(
+            accounts_repo,
+            StubUsageRepository(primary={}, secondary={}),
+            StubStickySessionsRepository(),
+        )
+    )
+
+    selection = await balancer.select_account(kyc_requirement="required")
+
+    assert selection.account is not None
+    assert selection.account.id == kyc.id
+
+
+@pytest.mark.asyncio
+async def test_load_balancer_required_kyc_returns_stable_fail_closed_error() -> None:
+    non_kyc = _make_account("non-kyc-only")
+    accounts_repo = StubAccountsRepository([non_kyc])
+    balancer = LoadBalancer(
+        lambda: _repo_factory(
+            accounts_repo,
+            StubUsageRepository(primary={}, secondary={}),
+            StubStickySessionsRepository(),
+        )
+    )
+
+    selection = await balancer.select_account(kyc_requirement="required")
+
+    assert selection.account is None
+    assert selection.error_code == KYC_ROUTE_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_load_balancer_ordinary_preference_chooses_non_kyc_before_starred_kyc() -> None:
+    non_kyc = _make_account("ordinary-non-kyc")
+    kyc_starred = _make_account("starred-kyc")
+    kyc_starred.kyc_enabled = True
+    kyc_starred.primary_drain_priority_enabled = True
+    accounts_repo = StubAccountsRepository([kyc_starred, non_kyc])
+    balancer = LoadBalancer(
+        lambda: _repo_factory(
+            accounts_repo,
+            StubUsageRepository(primary={}, secondary={}),
+            StubStickySessionsRepository(),
+        )
+    )
+
+    selection = await balancer.select_account(prefer_non_kyc=True)
+
+    assert selection.account is not None
+    assert selection.account.id == non_kyc.id
+
+
+@pytest.mark.asyncio
 async def test_select_account_required_responses_filters_mixed_pool_to_capable_provider() -> None:
     oauth_account = _make_account("acc-capability-oauth")
     provider_account = _make_api_key_provider_account(
@@ -798,7 +894,7 @@ async def test_select_account_prefers_budget_safe_account_when_any_exist() -> No
 
 
 @pytest.mark.asyncio
-async def test_count_routable_budget_safe_accounts_prefers_safe_pool() -> None:
+async def test_routable_budget_safe_account_ids_prefers_safe_pool() -> None:
     safe_one = _make_account("acc-safe-1", "safe1@example.com")
     safe_two = _make_account("acc-safe-2", "safe2@example.com")
     pressured = _make_account("acc-pressured", "pressured@example.com")
@@ -871,15 +967,13 @@ async def test_count_routable_budget_safe_accounts_prefers_safe_pool() -> None:
     sticky_repo = StubStickySessionsRepository()
     balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
 
-    count = await balancer.count_routable_budget_safe_accounts(budget_threshold_pct=95.0)
     account_ids = await balancer.routable_budget_safe_account_ids(budget_threshold_pct=95.0)
 
-    assert count == 2
     assert account_ids == {safe_one.id, safe_two.id}
 
 
 @pytest.mark.asyncio
-async def test_count_routable_budget_safe_accounts_falls_back_when_all_pressured() -> None:
+async def test_routable_budget_safe_account_ids_falls_back_when_all_pressured() -> None:
     first = _make_account("acc-first", "first@example.com")
     second = _make_account("acc-second", "second@example.com")
     now = utcnow()
@@ -930,10 +1024,8 @@ async def test_count_routable_budget_safe_accounts_falls_back_when_all_pressured
     sticky_repo = StubStickySessionsRepository()
     balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
 
-    count = await balancer.count_routable_budget_safe_accounts(budget_threshold_pct=95.0)
     account_ids = await balancer.routable_budget_safe_account_ids(budget_threshold_pct=95.0)
 
-    assert count == 2
     assert account_ids == {first.id, second.id}
 
 
@@ -2026,235 +2118,6 @@ async def test_sync_runtime_state_bumps_version_for_status_only_updates() -> Non
     assert balancer._runtime[account.id].version == initial_version + 1
 
 
-@pytest.mark.skip(reason="T21 per-account locking eliminates version conflicts that this test was designed to catch")
-@pytest.mark.asyncio
-async def test_select_account_reloads_inputs_after_version_conflict(monkeypatch) -> None:
-    now = utcnow()
-    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
-    account = _make_account("acc-reload-after-conflict", "reload-after-conflict@example.com")
-    primary_entry = UsageHistory(
-        id=1,
-        account_id=account.id,
-        recorded_at=now,
-        window="primary",
-        used_percent=10.0,
-        reset_at=now_epoch + 300,
-        window_minutes=5,
-    )
-    secondary_entry = UsageHistory(
-        id=2,
-        account_id=account.id,
-        recorded_at=now,
-        window="secondary",
-        used_percent=10.0,
-        reset_at=now_epoch + 3600,
-        window_minutes=60,
-    )
-
-    accounts_repo = StubAccountsRepository([account])
-    usage_repo = StubUsageRepository(primary={account.id: primary_entry}, secondary={account.id: secondary_entry})
-    sticky_repo = StubStickySessionsRepository()
-    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
-
-    original_load_selection_inputs = balancer._load_selection_inputs
-    load_calls = 0
-
-    async def counted_load_selection_inputs(
-        *,
-        model: str | None,
-        additional_limit_name: str | None = None,
-        account_ids: Collection[str] | None = None,
-        **kwargs: object,
-    ):
-        nonlocal load_calls
-        load_calls += 1
-        return await original_load_selection_inputs(
-            model=model,
-            additional_limit_name=additional_limit_name,
-            account_ids=account_ids,
-            **kwargs,
-        )
-
-    original_select_account = load_balancer_module.select_account
-    first_call = True
-
-    def conflict_injecting_select_account(states, **kwargs):
-        nonlocal first_call
-        if first_call:
-            first_call = False
-            account.status = AccountStatus.DEACTIVATED
-            account.deactivation_reason = "Refresh token expired - re-login required"
-            balancer._runtime.setdefault(account.id, RuntimeState()).version += 1
-        return original_select_account(states, **kwargs)
-
-    monkeypatch.setattr(balancer, "_load_selection_inputs", counted_load_selection_inputs)
-    monkeypatch.setattr(load_balancer_module, "select_account", conflict_injecting_select_account)
-
-    selection = await balancer.select_account()
-
-    assert load_calls >= 2
-    assert selection.account is None
-
-
-@pytest.mark.skip(reason="T21 per-account locking eliminates version conflicts that this test was designed to catch")
-@pytest.mark.asyncio
-async def test_select_account_does_not_hold_runtime_lock_during_conflict_reload(monkeypatch) -> None:
-    now = utcnow()
-    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
-    account = _make_account("acc-conflict-reload-unblocks-runtime", "conflict-reload@example.com")
-    primary_entry = UsageHistory(
-        id=1,
-        account_id=account.id,
-        recorded_at=now,
-        window="primary",
-        used_percent=10.0,
-        reset_at=now_epoch + 300,
-        window_minutes=5,
-    )
-    secondary_entry = UsageHistory(
-        id=2,
-        account_id=account.id,
-        recorded_at=now,
-        window="secondary",
-        used_percent=10.0,
-        reset_at=now_epoch + 3600,
-        window_minutes=60,
-    )
-
-    accounts_repo = StubAccountsRepository([account])
-    usage_repo = StubUsageRepository(primary={account.id: primary_entry}, secondary={account.id: secondary_entry})
-    sticky_repo = StubStickySessionsRepository()
-    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
-
-    original_load_selection_inputs = balancer._load_selection_inputs
-    reload_started = asyncio.Event()
-    release_reload = asyncio.Event()
-    load_calls = 0
-
-    async def blocking_load_selection_inputs(*, model: str | None, additional_limit_name: str | None = None):
-        nonlocal load_calls
-        load_calls += 1
-        if load_calls == 2:
-            reload_started.set()
-            await release_reload.wait()
-        return await original_load_selection_inputs(model=model, additional_limit_name=additional_limit_name)
-
-    original_select_account = load_balancer_module.select_account
-    first_call = True
-
-    def conflict_injecting_select_account(states, **kwargs):
-        nonlocal first_call
-        if first_call:
-            first_call = False
-            balancer._runtime.setdefault(account.id, RuntimeState()).version += 1
-        return original_select_account(states, **kwargs)
-
-    monkeypatch.setattr(balancer, "_load_selection_inputs", blocking_load_selection_inputs)
-    monkeypatch.setattr(load_balancer_module, "select_account", conflict_injecting_select_account)
-
-    select_task = asyncio.create_task(balancer.select_account())
-    await reload_started.wait()
-
-    record_error_task = asyncio.create_task(balancer.record_error(account))
-    await asyncio.sleep(0.01)
-
-    assert record_error_task.done()
-    runtime = balancer._runtime[account.id]
-    assert runtime.error_count == 1
-    assert runtime.last_error_at is not None
-
-    release_reload.set()
-    selection = await select_task
-    assert selection.account is not None
-
-
-@pytest.mark.skip(reason="T21 per-account locking eliminates version conflicts that this test was designed to catch")
-@pytest.mark.asyncio
-async def test_select_account_sticky_reloads_inputs_after_stale_selected_persistence(monkeypatch) -> None:
-    now = utcnow()
-    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
-    account = _make_account("acc-sticky-stale-selected", "sticky-stale-selected@example.com")
-    primary_entry = UsageHistory(
-        id=1,
-        account_id=account.id,
-        recorded_at=now,
-        window="primary",
-        used_percent=10.0,
-        reset_at=now_epoch + 300,
-        window_minutes=5,
-    )
-    secondary_entry = UsageHistory(
-        id=2,
-        account_id=account.id,
-        recorded_at=now,
-        window="secondary",
-        used_percent=10.0,
-        reset_at=now_epoch + 3600,
-        window_minutes=60,
-    )
-
-    accounts_repo = StubAccountsRepository([account])
-    usage_repo = StubUsageRepository(primary={account.id: primary_entry}, secondary={account.id: secondary_entry})
-    sticky_repo = StubStickySessionsRepository()
-    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
-
-    original_load_selection_inputs = balancer._load_selection_inputs
-    load_calls = 0
-
-    async def counted_load_selection_inputs(
-        *,
-        model: str | None,
-        additional_limit_name: str | None = None,
-        account_ids: Collection[str] | None = None,
-        **kwargs: object,
-    ):
-        nonlocal load_calls
-        load_calls += 1
-        return await original_load_selection_inputs(
-            model=model,
-            additional_limit_name=additional_limit_name,
-            account_ids=account_ids,
-            **kwargs,
-        )
-
-    async def pinned_account_id(
-        key: str,
-        *,
-        kind: StickySessionKind,
-        max_age_seconds: int | None = None,
-    ) -> str | None:
-        del key, kind, max_age_seconds
-        return account.id
-
-    original_persist_selection_state = balancer._persist_selection_state
-    first_persist = True
-
-    async def stale_selected_persist(
-        accounts_repo: AccountsRepository,
-        account_map: dict[str, Account],
-        states: list[Any],
-    ) -> set[str]:
-        nonlocal first_persist
-        if first_persist:
-            first_persist = False
-            account.status = AccountStatus.DEACTIVATED
-            account.deactivation_reason = "Refresh token expired - re-login required"
-            return {account.id}
-        return await original_persist_selection_state(accounts_repo, account_map, states)
-
-    monkeypatch.setattr(balancer, "_load_selection_inputs", counted_load_selection_inputs)
-    monkeypatch.setattr(sticky_repo, "get_account_id", pinned_account_id)
-    monkeypatch.setattr(balancer, "_persist_selection_state", stale_selected_persist)
-
-    selection = await balancer.select_account(
-        sticky_key="sticky-session-1",
-        sticky_kind=StickySessionKind.CODEX_SESSION,
-    )
-
-    assert load_calls >= 2
-    assert selection.account is None
-
-
 @pytest.mark.asyncio
 async def test_select_account_sticky_does_not_return_stale_selection_at_retry_cap(monkeypatch) -> None:
     now = utcnow()
@@ -2470,7 +2333,7 @@ async def test_select_account_excludes_oauth_for_gated_provider_model_without_re
         ),
     )
     monkeypatch.setattr(
-        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model_id",
+        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model",
         lambda model: "gpt_5_5" if model == "gpt-5.5" else None,
     )
 
@@ -2587,6 +2450,48 @@ async def test_select_account_empty_pool_preserves_no_accounts_for_modeled_reque
     assert selection.error_code is None
     assert selection.error_message is not None
     assert "No available accounts" in selection.error_message
+
+
+@pytest.mark.asyncio
+async def test_select_account_reports_recoverable_wait_for_single_class_eligible_error_backoff() -> None:
+    now = utcnow()
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    account = _make_account("acc-single-non-kyc", "single-non-kyc@example.com")
+    primary_entry = UsageHistory(
+        id=1,
+        account_id=account.id,
+        recorded_at=now,
+        window="primary",
+        used_percent=10.0,
+        reset_at=now_epoch + 300,
+        window_minutes=5,
+    )
+    secondary_entry = UsageHistory(
+        id=2,
+        account_id=account.id,
+        recorded_at=now,
+        window="secondary",
+        used_percent=10.0,
+        reset_at=now_epoch + 3600,
+        window_minutes=60,
+    )
+    accounts_repo = StubAccountsRepository([account])
+    usage_repo = StubUsageRepository(primary={account.id: primary_entry}, secondary={account.id: secondary_entry})
+    sticky_repo = StubStickySessionsRepository()
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+    balancer._runtime[account.id] = RuntimeState(error_count=3, last_error_at=time.time())
+
+    selection = await balancer.select_account(
+        sticky_key="session-non-kyc",
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        kyc_requirement="forbidden",
+        enforce_sticky_kyc_class=True,
+    )
+
+    assert selection.account is None
+    assert selection.error_message is not None
+    assert selection.error_message.startswith("Accounts are temporarily unavailable")
+    assert selection.retry_after_seconds == pytest.approx(30.0, abs=1.0)
 
 
 @pytest.mark.asyncio
@@ -2830,7 +2735,7 @@ async def test_select_account_uses_latest_model_additional_quota_for_budget(monk
         lambda: SimpleNamespace(plan_types_for_model=lambda _model: frozenset({"plus"})),
     )
     monkeypatch.setattr(
-        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model_id",
+        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model",
         lambda model: "gpt_5_5" if model == "gpt-5.5" else None,
     )
 
@@ -2866,7 +2771,7 @@ async def test_select_account_allows_gated_model_when_quota_key_has_no_history(m
         lambda: SimpleNamespace(plan_types_for_model=lambda _model: frozenset({"plus"})),
     )
     monkeypatch.setattr(
-        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model_id",
+        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model",
         lambda model: "gpt_5_5" if model == "gpt-5.5" else None,
     )
 
@@ -2922,7 +2827,7 @@ async def test_select_account_ignores_paused_provider_for_gated_model(monkeypatc
         ),
     )
     monkeypatch.setattr(
-        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model_id",
+        "app.modules.proxy.load_balancer.get_additional_quota_key_for_model",
         lambda model: "gpt_5_5" if model == "gpt-5.5" else None,
     )
 

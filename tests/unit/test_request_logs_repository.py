@@ -229,6 +229,24 @@ async def test_find_latest_account_id_for_response_id_prefers_session_then_falls
 
 
 @pytest.mark.asyncio
+async def test_find_latest_account_id_for_response_id_strict_session_scope_never_falls_back() -> None:
+    session = AsyncMock()
+    session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: None)
+    repo = RequestLogsRepository(session)
+
+    owner = await repo.find_latest_account_id_for_response_id(
+        response_id="resp_other_root",
+        api_key_id="api_key_1",
+        session_id="opaque_policy_1",
+        strict_session_scope=True,
+    )
+
+    assert owner is None
+    session.execute.assert_awaited_once()
+    assert "request_logs.session_id = :session_id_1" in str(session.execute.await_args.args[0])
+
+
+@pytest.mark.asyncio
 async def test_find_latest_account_id_for_response_id_ignores_blank_response_id() -> None:
     session = AsyncMock()
     repo = RequestLogsRepository(session)

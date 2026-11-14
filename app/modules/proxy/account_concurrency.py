@@ -80,6 +80,15 @@ class AccountModelConcurrencyLimiter:
         with self._lock:
             return self._active.get((account_id, _model_key(model)), 0)
 
+    def active_counts(self, *, model: str | None) -> dict[str, int]:
+        model_key = _model_key(model)
+        with self._lock:
+            return {
+                account_id: active
+                for (account_id, active_model_key), active in self._active.items()
+                if active_model_key == model_key and active > 0
+            }
+
     def _release(self, account_id: str, model_key: str) -> None:
         with self._lock:
             key = (account_id, model_key)

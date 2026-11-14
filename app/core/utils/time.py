@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import overload
 
 
 def utcnow() -> datetime:
@@ -16,6 +17,14 @@ def to_utc_naive(value: datetime) -> datetime:
 def naive_utc_to_epoch(dt: datetime) -> int:
     """Convert a naive-UTC datetime to Unix epoch seconds."""
     return int(dt.replace(tzinfo=timezone.utc).timestamp())
+
+
+@overload
+def from_epoch_seconds(value: int | float) -> datetime: ...
+
+
+@overload
+def from_epoch_seconds(value: None) -> None: ...
 
 
 def from_epoch_seconds(value: int | float | None) -> datetime | None:

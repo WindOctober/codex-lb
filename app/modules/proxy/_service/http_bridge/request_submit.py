@@ -566,6 +566,26 @@ class _HTTPBridgeRequestSubmitMixin:
                         send_request=False,
                     )
                     if recovered:
+                        if request_state.proxy_injected_previous_response_id:
+                            if not (
+                                request_state.fresh_upstream_request_text
+                                and request_state.fresh_upstream_request_is_retry_safe
+                            ):
+                                raise ProxyResponseError(
+                                    502,
+                                    openai_error("stream_incomplete", "New upstream transport requires a full resend"),
+                                )
+                            text_data, forwarded_service_tier = _http_bridge_text_with_account_service_tier(
+                                request_state.fresh_upstream_request_text,
+                                session.account,
+                                api_key=request_state.api_key,
+                            )
+                            request_state.previous_response_id = None
+                            request_state.proxy_injected_previous_response_id = False
+                            request_state.request_text = text_data
+                            if forwarded_service_tier is not None:
+                                request_state.service_tier = forwarded_service_tier
+                                request_state.requested_service_tier = forwarded_service_tier
                         session.closed = False
                         restore_failure = await self._restore_http_bridge_session_after_reconnect(
                             session,
@@ -636,11 +656,12 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_deadline_at=_request_deadline_at(request_state, request_budget_seconds),
                 api_key=session.api_key,
             )
-            await self._maybe_prewarm_http_bridge_session(
-                session,
-                request_state=request_state,
-                text_data=text_data,
-            )
+            if not session.recovery_probe_origin:
+                await self._maybe_prewarm_http_bridge_session(
+                    session,
+                    request_state=request_state,
+                    text_data=text_data,
+                )
             _ensure_request_budget_remaining(request_state, request_budget_seconds)
             request_state.account_model_concurrency = self._try_acquire_account_model_concurrency(
                 account=session.account,
@@ -732,6 +753,7 @@ class _HTTPBridgeRequestSubmitMixin:
                         cleanup_tasks=self._proxy_cleanup_tasks,
                     )
                     request_state.http_bridge_send_completed_at = time.monotonic()
+                    session.pending_changed.set()
                     session.last_used_at = time.monotonic()
                     submitted = True
                 finally:
@@ -1207,19 +1229,14 @@ class _HTTPBridgeRequestSubmitMixin:
                             session,
                             reason="reconnect-reader-cancellation-timeout",
                             error_code="upstream_unavailable",
-                            error_message=(
-                                "HTTP responses session bridge reader did not shut down cleanly"
-                            ),
+                            error_message=("HTTP responses session bridge reader did not shut down cleanly"),
                         )
 
             _schedule_tracked_background_task(
                 self._proxy_cleanup_tasks,
                 retire_reader_owned_session(),
                 name=f"http-bridge-reader-retire-{request_state.request_id}",
-                label=(
-                    "HTTP bridge reader-timeout retirement "
-                    f"request_id={request_state.request_id}"
-                ),
+                label=(f"HTTP bridge reader-timeout retirement request_id={request_state.request_id}"),
             )
 
         if _remaining_budget_seconds(deadline) <= 0:
@@ -1295,6 +1312,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 api_key=session.api_key,
                 sticky_key=session.affinity.key,
                 sticky_kind=session.affinity.kind,
+                legacy_sticky_key=session.affinity.legacy_sticky_key,
                 reallocate_sticky=session.affinity.reallocate_sticky,
                 sticky_max_age_seconds=session.affinity.max_age_seconds,
                 prefer_earlier_reset_accounts=settings.prefer_earlier_reset_accounts,
@@ -1304,6 +1322,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 preferred_account_id=preferred_candidate_id,
                 held_http_bridge_session_account_id=session.account.id,
                 required_upstream_wire_api=session.affinity.required_upstream_wire_api,
+                sticky_tenant_id=session.affinity.tenant_id,
+                codex_session_policy_id=session.affinity.session_policy_id,
+                codex_turn_risk_verdict=session.affinity.turn_risk_verdict,
             )
             account = selection.account
             if account is None:
@@ -1545,6 +1566,9 @@ class _HTTPBridgeRequestSubmitMixin:
         session.upstream_close_owned = False
         session.upstream_reconnect_count += 1
         session.upstream_control = _WebSocketUpstreamControl()
+        session.last_completed_response_id = None
+        session.last_completed_input_count = 0
+        session.last_completed_input_prefix_fingerprint = None
         session.closed = False
         session.upstream_turn_state = _upstream_turn_state_from_socket(upstream) or session.upstream_turn_state
         if session.defer_reader_start:
@@ -1868,9 +1892,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     resolution_future=resolution_future,
                 )
                 if request_state.response_id is not None:
-                    existing = session.discarded_request_accounting.get(
-                        request_state.response_id
-                    )
+                    existing = session.discarded_request_accounting.get(request_state.response_id)
                     if existing is not None:
                         if existing.request_state is not request_state:
                             schedule_local_settlement(reservation, resolution_future)
@@ -1879,14 +1901,10 @@ class _HTTPBridgeRequestSubmitMixin:
                         schedule_local_settlement(reservation, resolution_future)
                         return
                     session.discarded_response_ids.add(request_state.response_id)
-                    session.discarded_request_accounting[
-                        request_state.response_id
-                    ] = discarded_accounting
+                    session.discarded_request_accounting[request_state.response_id] = discarded_accounting
                     return
 
-                existing = session.anonymous_discarded_request_accounting.get(
-                    request_state.request_id
-                )
+                existing = session.anonymous_discarded_request_accounting.get(request_state.request_id)
                 if existing is not None:
                     if existing.request_state is not request_state:
                         schedule_local_settlement(reservation, resolution_future)
@@ -1894,9 +1912,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 if session.discarded_accounting_reconciliation_owned:
                     schedule_local_settlement(reservation, resolution_future)
                     return
-                session.anonymous_discarded_request_accounting[
-                    request_state.request_id
-                ] = discarded_accounting
+                session.anonymous_discarded_request_accounting[request_state.request_id] = discarded_accounting
 
         async def detach_request() -> bool:
             removed = False

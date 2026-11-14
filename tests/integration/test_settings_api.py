@@ -30,6 +30,7 @@ async def test_settings_api_get_and_update(async_client):
     assert payload["httpResponsesSessionBridgePromptCacheIdleTtlSeconds"] == 3600
     assert payload["httpResponsesSessionBridgeGatewaySafeMode"] is False
     assert payload["stickyReallocationBudgetThresholdPct"] == 95.0
+    assert payload["starredAccountOverrideEnabled"] is False
     assert payload["importWithoutOverwrite"] is True
     assert payload["totpRequiredOnLogin"] is False
     assert payload["totpConfigured"] is False
@@ -49,6 +50,7 @@ async def test_settings_api_get_and_update(async_client):
             "httpResponsesSessionBridgePromptCacheIdleTtlSeconds": 1800,
             "httpResponsesSessionBridgeGatewaySafeMode": True,
             "stickyReallocationBudgetThresholdPct": 90.0,
+            "starredAccountOverrideEnabled": True,
             "importWithoutOverwrite": False,
             "totpRequiredOnLogin": False,
             "apiKeyAuthEnabled": True,
@@ -65,6 +67,7 @@ async def test_settings_api_get_and_update(async_client):
     assert updated["httpResponsesSessionBridgePromptCacheIdleTtlSeconds"] == 1800
     assert updated["httpResponsesSessionBridgeGatewaySafeMode"] is True
     assert updated["stickyReallocationBudgetThresholdPct"] == 90.0
+    assert updated["starredAccountOverrideEnabled"] is True
     assert updated["importWithoutOverwrite"] is False
     assert updated["totpRequiredOnLogin"] is False
     assert updated["totpConfigured"] is False
@@ -84,6 +87,7 @@ async def test_settings_api_get_and_update(async_client):
     assert payload["httpResponsesSessionBridgePromptCacheIdleTtlSeconds"] == 1800
     assert payload["httpResponsesSessionBridgeGatewaySafeMode"] is True
     assert payload["stickyReallocationBudgetThresholdPct"] == 90.0
+    assert payload["starredAccountOverrideEnabled"] is True
     assert payload["importWithoutOverwrite"] is False
     assert payload["totpRequiredOnLogin"] is False
     assert payload["totpConfigured"] is False
@@ -146,3 +150,20 @@ async def test_settings_api_preserves_starred_priority_when_routing_leaves_drain
     accounts = (await async_client.get("/api/accounts")).json()["accounts"]
     account = next(item for item in accounts if item["accountId"] == expected_account_id)
     assert account["primaryDrainPriorityEnabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_settings_api_accepts_least_loaded_routing(async_client) -> None:
+    current = (await async_client.get("/api/settings")).json()
+
+    response = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": current["stickyThreadsEnabled"],
+            "preferEarlierResetAccounts": current["preferEarlierResetAccounts"],
+            "routingStrategy": "least_loaded",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["routingStrategy"] == "least_loaded"

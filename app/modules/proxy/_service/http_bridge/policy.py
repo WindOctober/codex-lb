@@ -1,21 +1,25 @@
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Mapping
 from typing import Literal, Protocol
 
-from app.core.account_groups import account_builtin_group_names
 from app.core.openai.model_registry import get_model_registry
 from app.core.resilience.overload import is_local_overload_error_code
 from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus
 from app.modules.api_keys.service import ApiKeyData
+from app.modules.codex_sessions.routing_policy import account_satisfies_established_routing_class
 from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,
+    _AffinityPolicy,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
 )
-from app.modules.proxy._service.upstream_account import _account_supports_required_upstream_wire_api
+from app.modules.proxy._service.upstream_account import (
+    _account_supports_required_upstream_wire_api,
+    _api_key_allows_account,
+    _supported_models_for_account,
+)
 from app.modules.proxy.load_balancer import AccountSelection
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -110,28 +114,7 @@ def _http_bridge_account_label(account: Account) -> str:
 
 
 def _http_bridge_session_allows_api_key(session: "_HTTPBridgeSession", api_key: ApiKeyData | None) -> bool:
-    if api_key is None:
-        return True
     return _api_key_allows_account(api_key, session.account)
-
-
-def _api_key_allows_account(api_key: ApiKeyData, account: Account) -> bool:
-    if api_key.account_assignment_scope_enabled and account.id not in api_key.assigned_account_ids:
-        return False
-    if not api_key.allowed_groups:
-        return True
-    return bool(_account_group_names(account) & set(api_key.allowed_groups))
-
-
-def _account_group_names(account: Account) -> set[str]:
-    memberships = account.__dict__.get("group_memberships", [])
-    groups = {
-        membership.group_name.strip().lower()
-        for membership in memberships
-        if getattr(membership, "group_name", None) and membership.group_name.strip()
-    }
-    groups.update(account_builtin_group_names(account))
-    return groups
 
 
 def _http_bridge_session_reusable_for_request(
@@ -142,8 +125,14 @@ def _http_bridge_session_reusable_for_request(
     previous_response_id: str | None,
     request_model: str | None,
     required_upstream_wire_api: str | None = None,
+    incoming_affinity: _AffinityPolicy | None = None,
     model_registry: _ModelPlanRegistry | None = None,
 ) -> bool:
+    if _http_bridge_session_codex_policy_conflict(
+        session=session,
+        incoming_affinity=incoming_affinity,
+    ):
+        return False
     if not _account_supports_required_upstream_wire_api(session.account, required_upstream_wire_api):
         return False
     if not _http_bridge_session_account_supports_request_model(
@@ -159,6 +148,32 @@ def _http_bridge_session_reusable_for_request(
     if previous_response_id is not None:
         return True
     return not session.codex_session
+
+
+def _http_bridge_session_codex_policy_conflict(
+    *,
+    session: "_HTTPBridgeSession",
+    incoming_affinity: _AffinityPolicy | None,
+) -> bool:
+    if incoming_affinity is None or incoming_affinity.session_policy_id is None:
+        return False
+    existing_affinity = session.affinity
+    if (
+        existing_affinity.session_policy_id != incoming_affinity.session_policy_id
+        or existing_affinity.tenant_id != incoming_affinity.tenant_id
+    ):
+        return True
+    routing_class = incoming_affinity.session_routing_class
+    if routing_class in {"kyc", "non_kyc"}:
+        return not account_satisfies_established_routing_class(
+            routing_class,
+            account_kyc_enabled=session.account.kyc_enabled,
+        )
+    return (
+        routing_class == "unestablished"
+        and incoming_affinity.turn_risk_verdict in {"risky", "indeterminate"}
+        and not session.account.kyc_enabled
+    )
 
 
 def _http_bridge_session_account_supports_request_model(
@@ -184,7 +199,7 @@ def _account_supports_http_bridge_request_model(
         return True
     provider_kind = getattr(account, "provider_kind", None)
     if provider_kind == ACCOUNT_PROVIDER_API_KEY:
-        supported_models = _supported_models_for_account(account)
+        supported_models = _supported_models_for_account(account, logger=logger)
         return supported_models is None or request_model in supported_models
     plan_type = getattr(account, "plan_type", None)
     if plan_type is None:
@@ -192,21 +207,6 @@ def _account_supports_http_bridge_request_model(
     registry = model_registry if model_registry is not None else get_model_registry()
     allowed_plans = registry.plan_types_for_model(request_model)
     return allowed_plans is None or plan_type in allowed_plans
-
-
-def _supported_models_for_account(account: Account) -> set[str] | None:
-    raw = account.supported_models_json
-    if not raw:
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning("Invalid supported_models_json for account_id=%s", account.id)
-        return None
-    if not isinstance(payload, list):
-        return None
-    supported = {item.strip() for item in payload if isinstance(item, str) and item.strip()}
-    return supported or set()
 
 
 def _http_bridge_session_matches_preferred_account(

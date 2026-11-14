@@ -132,6 +132,7 @@ class RequestLogsRepository:
         response_id: str,
         api_key_id: str | None,
         session_id: str | None = None,
+        strict_session_scope: bool = False,
     ) -> str | None:
         response_id_value = response_id.strip()
         if not response_id_value:
@@ -162,8 +163,11 @@ class RequestLogsRepository:
         session_id_value = session_id.strip() if isinstance(session_id, str) else ""
         if session_id_value:
             scoped_owner = await _lookup_account_id([*base_conditions, RequestLog.session_id == session_id_value])
-            if scoped_owner is not None:
+            if scoped_owner is not None or strict_session_scope:
                 return scoped_owner
+
+        if strict_session_scope:
+            return None
 
         return await _lookup_account_id(base_conditions)
 

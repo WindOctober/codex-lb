@@ -7,6 +7,7 @@ from app.core.balancer.logic import (
     HEALTH_TIER_HEALTHY,
     HEALTH_TIER_PROBING,
     AccountState,
+    RoutingStrategy,
     evaluate_health_tier,
     failover_decision,
     select_account,
@@ -268,9 +269,9 @@ class TestEvaluateHealthTier:
         state = self._make_state(used_percent=90.0)
         assert evaluate_health_tier(state, now=1000.0) == HEALTH_TIER_DRAINING
 
-    def test_healthy_to_draining_high_secondary(self) -> None:
-        state = self._make_state(secondary_used_percent=95.0)
-        assert evaluate_health_tier(state, now=1000.0) == HEALTH_TIER_DRAINING
+    def test_high_secondary_usage_stays_healthy(self) -> None:
+        state = self._make_state(secondary_used_percent=100.0)
+        assert evaluate_health_tier(state, now=1000.0) == HEALTH_TIER_HEALTHY
 
     def test_healthy_to_draining_error_spike(self) -> None:
         state = self._make_state(error_count=2, last_error_at=990.0)
@@ -324,10 +325,6 @@ class TestEvaluateHealthTier:
     def test_just_below_primary_threshold(self) -> None:
         state = self._make_state(used_percent=84.9)
         assert evaluate_health_tier(state, now=1000.0) == HEALTH_TIER_HEALTHY
-
-    def test_exactly_at_secondary_threshold(self) -> None:
-        state = self._make_state(secondary_used_percent=90.0)
-        assert evaluate_health_tier(state, now=1000.0) == HEALTH_TIER_DRAINING
 
 
 class TestSelectAccountHealthTier:
@@ -398,3 +395,152 @@ class TestSelectAccountHealthTier:
         result = select_account(states, routing_strategy="capacity_weighted", deterministic_probe=True)
         assert result.account is not None
         assert result.account.account_id == "healthy"
+
+    @pytest.mark.parametrize(
+        "routing_strategy",
+        ["usage_weighted", "capacity_weighted", "high_waterline", "primary_drain"],
+    )
+    def test_claimed_probe_overrides_healthy_for_every_routing_strategy(
+        self,
+        routing_strategy: RoutingStrategy,
+    ) -> None:
+        states = [
+            AccountState(
+                "probe",
+                AccountStatus.ACTIVE,
+                used_percent=10.0,
+                secondary_used_percent=10.0,
+                health_tier=HEALTH_TIER_PROBING,
+                capacity_credits=10.0,
+            ),
+            AccountState(
+                "healthy",
+                AccountStatus.ACTIVE,
+                used_percent=80.0,
+                secondary_used_percent=80.0,
+                health_tier=HEALTH_TIER_HEALTHY,
+                capacity_credits=100.0,
+            ),
+        ]
+
+        result = select_account(
+            states,
+            now=1000.0,
+            routing_strategy=routing_strategy,
+            deterministic_probe=True,
+            claimed_probe_account_id="probe",
+        )
+
+        assert result.account is not None
+        assert result.account.account_id == "probe"
+
+    @pytest.mark.parametrize(
+        "routing_strategy",
+        ["usage_weighted", "capacity_weighted", "high_waterline", "primary_drain"],
+    )
+    def test_unclaimed_probe_does_not_change_normal_routing(
+        self,
+        routing_strategy: RoutingStrategy,
+    ) -> None:
+        states = [
+            AccountState(
+                "probe",
+                AccountStatus.ACTIVE,
+                used_percent=0.0,
+                secondary_used_percent=0.0,
+                health_tier=HEALTH_TIER_PROBING,
+                capacity_credits=1000.0,
+                primary_drain_score=1000.0,
+            ),
+            AccountState(
+                "healthy",
+                AccountStatus.ACTIVE,
+                used_percent=50.0,
+                secondary_used_percent=50.0,
+                health_tier=HEALTH_TIER_HEALTHY,
+                capacity_credits=10.0,
+                primary_drain_score=1.0,
+            ),
+        ]
+
+        result = select_account(
+            states,
+            now=1000.0,
+            routing_strategy=routing_strategy,
+            deterministic_probe=True,
+        )
+
+        assert result.account is not None
+        assert result.account.account_id == "healthy"
+
+    @pytest.mark.parametrize(
+        "claimed_probe",
+        [
+            AccountState(
+                "probe",
+                AccountStatus.PAUSED,
+                health_tier=HEALTH_TIER_PROBING,
+            ),
+            AccountState(
+                "probe",
+                AccountStatus.RATE_LIMITED,
+                reset_at=1100.0,
+                health_tier=HEALTH_TIER_PROBING,
+            ),
+            AccountState(
+                "probe",
+                AccountStatus.ACTIVE,
+                cooldown_until=1100.0,
+                health_tier=HEALTH_TIER_PROBING,
+            ),
+            AccountState(
+                "probe",
+                AccountStatus.ACTIVE,
+                error_count=3,
+                last_error_at=999.0,
+                health_tier=HEALTH_TIER_PROBING,
+            ),
+        ],
+        ids=["paused", "rate-limited", "cooldown", "error-backoff"],
+    )
+    def test_claimed_probe_does_not_bypass_hard_eligibility(self, claimed_probe: AccountState) -> None:
+        healthy = AccountState(
+            "healthy",
+            AccountStatus.ACTIVE,
+            used_percent=50.0,
+            health_tier=HEALTH_TIER_HEALTHY,
+        )
+
+        result = select_account(
+            [claimed_probe, healthy],
+            now=1000.0,
+            routing_strategy="usage_weighted",
+            claimed_probe_account_id="probe",
+        )
+
+        assert result.account is not None
+        assert result.account.account_id == "healthy"
+
+    def test_claimed_account_must_still_be_probing(self) -> None:
+        claimed_healthy = AccountState(
+            "claimed",
+            AccountStatus.ACTIVE,
+            used_percent=80.0,
+            health_tier=HEALTH_TIER_HEALTHY,
+        )
+        normal_winner = AccountState(
+            "winner",
+            AccountStatus.ACTIVE,
+            used_percent=10.0,
+            health_tier=HEALTH_TIER_HEALTHY,
+        )
+
+        result = select_account(
+            [claimed_healthy, normal_winner],
+            now=1000.0,
+            routing_strategy="usage_weighted",
+            claimed_probe_account_id="claimed",
+        )
+
+        assert result.account is not None
+        assert result.account.account_id == "winner"

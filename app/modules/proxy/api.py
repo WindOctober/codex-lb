@@ -25,7 +25,7 @@ from app.core.auth.dependencies import (
     validate_proxy_api_key_authorization,
     validate_usage_api_key,
 )
-from app.core.clients.proxy import ProxyResponseError
+from app.core.clients.proxy import ProxyResponseError, _is_native_codex_request
 from app.core.config.settings import Settings, get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.errors import OpenAIErrorEnvelope, openai_error, response_failed_event
@@ -57,10 +57,9 @@ from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRe
 from app.core.resilience.overload import is_local_overload_error_code, merge_retry_after_headers
 from app.core.runtime_logging import log_error_response
 from app.core.types import JsonValue
-from app.core.usage.types import UsageWindowRow
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
-from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus, AdditionalUsageHistory, UsageHistory
+from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus
 from app.db.session import get_background_session
 from app.dependencies import ProxyContext, get_proxy_context, get_proxy_websocket_context
 from app.modules.accounts.repository import AccountsRepository
@@ -83,6 +82,7 @@ from app.modules.proxy._service.support import (
     _await_shielded_cleanup,
     _CompactReservationOwnership,
 )
+from app.modules.proxy._service.transport_policy import _http_upstream_transport_override
 from app.modules.proxy.helpers import _rate_limit_details
 from app.modules.proxy.http_bridge_forwarding import parse_forwarded_request
 from app.modules.proxy.request_policy import (
@@ -124,6 +124,7 @@ class _OwnedStreamingResponse(StreamingResponse):
 _PUBLIC_RESPONSE_OUTPUT_ITEM_TYPES = frozenset(
     {
         "message",
+        "compaction",
         "function_call",
         "function_call_output",
         "reasoning",
@@ -179,6 +180,7 @@ _UNAVAILABLE_SELECTION_ERROR_CODES = {
     "additional_quota_data_unavailable",
     "no_additional_quota_eligible_accounts",
     "upstream_capability_unavailable",
+    "kyc_route_unavailable",
 }
 
 
@@ -627,9 +629,11 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     primary_latest = await usage_repository.latest_by_account(window="primary")
     secondary_latest = await usage_repository.latest_by_account(window="secondary")
 
-    primary_rows_by_account = {entry.account_id: _usage_entry_to_window_row(entry) for entry in primary_latest.values()}
+    primary_rows_by_account = {
+        entry.account_id: usage_core.usage_window_row(entry) for entry in primary_latest.values()
+    }
     secondary_rows_by_account = {
-        entry.account_id: _usage_entry_to_window_row(entry) for entry in secondary_latest.values()
+        entry.account_id: usage_core.usage_window_row(entry) for entry in secondary_latest.values()
     }
     latest_quota_key = get_latest_model_quota_key()
     if latest_quota_key:
@@ -637,10 +641,10 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
         latest_primary = await additional_repository.latest_by_account(latest_quota_key, "primary")
         latest_secondary = await additional_repository.latest_by_account(latest_quota_key, "secondary")
         primary_rows_by_account.update(
-            (entry.account_id, _additional_usage_entry_to_window_row(entry)) for entry in latest_primary.values()
+            (entry.account_id, usage_core.usage_window_row(entry)) for entry in latest_primary.values()
         )
         secondary_rows_by_account.update(
-            (entry.account_id, _additional_usage_entry_to_window_row(entry)) for entry in latest_secondary.values()
+            (entry.account_id, usage_core.usage_window_row(entry)) for entry in latest_secondary.values()
         )
 
     primary_rows = list(primary_rows_by_account.values())
@@ -694,26 +698,6 @@ async def _load_accounts_by_id(session: AsyncSession, account_ids: set[str]) -> 
         )
     )
     return list(result.scalars().all())
-
-
-def _usage_entry_to_window_row(entry: UsageHistory) -> UsageWindowRow:
-    return UsageWindowRow(
-        account_id=entry.account_id,
-        used_percent=entry.used_percent,
-        reset_at=entry.reset_at,
-        window_minutes=entry.window_minutes,
-        recorded_at=entry.recorded_at,
-    )
-
-
-def _additional_usage_entry_to_window_row(entry: AdditionalUsageHistory) -> UsageWindowRow:
-    return UsageWindowRow(
-        account_id=entry.account_id,
-        used_percent=entry.used_percent,
-        reset_at=entry.reset_at,
-        window_minutes=entry.window_minutes,
-        recorded_at=entry.recorded_at,
-    )
 
 
 @transcribe_router.post("/transcribe")
@@ -1199,26 +1183,27 @@ async def _build_models_response(api_key: ApiKeyData | None) -> Response:
         if not is_public_model(model, allowed_models):
             continue
         items_by_id[slug] = _to_model_list_item(slug, model, created=created)
+    provider_model_ids: set[str] = set()
     async with get_background_session() as session:
         accounts_repo = AccountsRepository(session)
-        accounts = await accounts_repo.list_accounts()
-    for account in accounts:
-        if account.provider_kind != ACCOUNT_PROVIDER_API_KEY:
-            continue
-        if account.status in {AccountStatus.PAUSED, AccountStatus.DEACTIVATED}:
-            continue
-        for model_id in _provider_supported_models(account):
-            if not _is_model_visible_for_api_key(model_id, allowed_models):
+        for account in await accounts_repo.list_accounts():
+            if account.provider_kind != ACCOUNT_PROVIDER_API_KEY:
                 continue
-            items_by_id.setdefault(
-                model_id,
-                ModelListItem(
-                    id=model_id,
-                    created=created,
-                    owned_by="codex-lb",
-                    metadata=_provider_model_metadata(model_id),
-                ),
-            )
+            if account.status in {AccountStatus.PAUSED, AccountStatus.DEACTIVATED}:
+                continue
+            provider_model_ids.update(_provider_supported_models(account))
+    for model_id in sorted(provider_model_ids):
+        if not _is_model_visible_for_api_key(model_id, allowed_models):
+            continue
+        items_by_id.setdefault(
+            model_id,
+            ModelListItem(
+                id=model_id,
+                created=created,
+                owned_by="codex-lb",
+                metadata=_provider_model_metadata(model_id),
+            ),
+        )
     await _release_reservation(reservation)
     items = sorted(items_by_id.values(), key=lambda item: item.id)
     return JSONResponse(content=ModelListResponse(data=items).model_dump(mode="json"))
@@ -1748,8 +1733,27 @@ async def _stream_responses(
                 )
         else:
             rate_limit_headers = {}
-        bridge_active = bridge_will_handle_request
         effective_headers = forwarded_headers or request.headers
+        bridge_active = bridge_will_handle_request
+        if bridge_active and not forwarded_request and _is_native_codex_request(effective_headers):
+            try:
+                dashboard_settings = await _await_operation_before_hard_timeout(
+                    context.service._http_bridge_dashboard_settings(),
+                    timeout_seconds=max(0.000001, request_deadline_at - time.monotonic()),
+                    tasks=context.service._proxy_cleanup_tasks,
+                    label="native HTTP transport preflight",
+                )
+            except TimeoutError:
+                context.service._schedule_websocket_reservation_release(
+                    reservation if owns_reservation else None,
+                    reason="native-http-transport-preflight-timeout",
+                )
+                return _logged_error_json_response(
+                    request, 504, openai_error("upstream_request_timeout", "Proxy request budget exhausted")
+                )
+            bridge_active = (
+                _http_upstream_transport_override(effective_headers, dashboard_settings, get_settings()) != "http"
+            )
         downstream_turn_state = (
             forwarded_downstream_turn_state
             if bridge_active and forwarded_downstream_turn_state is not None
@@ -2801,6 +2805,8 @@ def _normalize_public_output_item(
     allow_remote_compaction_v2: bool = False,
 ) -> dict[str, JsonValue] | None:
     item_type = item.get("type")
+    if allow_remote_compaction_v2 and item_type == "compaction_summary":
+        return _normalize_remote_compaction_summary_output_item(item)
     if isinstance(item_type, str) and _is_public_passthrough_output_item_type(
         item_type,
         allow_remote_compaction_v2=allow_remote_compaction_v2,
@@ -2814,6 +2820,22 @@ def _normalize_public_output_item(
         "role": "assistant",
         "status": item.get("status") if isinstance(item.get("status"), str) else "completed",
         "content": [{"type": "output_text", "text": text_value}],
+    }
+    item_id = item.get("id")
+    if isinstance(item_id, str) and item_id:
+        normalized["id"] = item_id
+    return normalized
+
+
+def _normalize_remote_compaction_summary_output_item(
+    item: Mapping[str, JsonValue],
+) -> dict[str, JsonValue] | None:
+    encrypted_content = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str) or not encrypted_content:
+        return None
+    normalized: dict[str, JsonValue] = {
+        "type": "compaction",
+        "encrypted_content": encrypted_content,
     }
     item_id = item.get("id")
     if isinstance(item_id, str) and item_id:

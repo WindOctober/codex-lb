@@ -18,6 +18,7 @@ from app.db.models import (
     ApiKeyPreferredGroup,
     ApiKeyUsageReservation,
     ApiKeyUsageReservationItem,
+    CodexRiskRoutingMode,
     LimitType,
     LimitWindow,
     RequestLog,
@@ -198,6 +199,7 @@ class ApiKeysRepository:
         enforced_reasoning_effort: str | None | _Unset = _UNSET,
         enforced_service_tier: str | None | _Unset = _UNSET,
         kyc_only: bool | _Unset = _UNSET,
+        codex_risk_routing_mode: CodexRiskRoutingMode | _Unset = _UNSET,
         account_assignment_scope_enabled: bool | _Unset = _UNSET,
         expires_at: datetime | None | _Unset = _UNSET,
         is_active: bool | _Unset = _UNSET,
@@ -227,6 +229,9 @@ class ApiKeysRepository:
         if kyc_only is not _UNSET:
             assert isinstance(kyc_only, bool)
             row.kyc_only = kyc_only
+        if codex_risk_routing_mode is not _UNSET:
+            assert isinstance(codex_risk_routing_mode, CodexRiskRoutingMode)
+            row.codex_risk_routing_mode = codex_risk_routing_mode
         if account_assignment_scope_enabled is not _UNSET:
             assert isinstance(account_assignment_scope_enabled, bool)
             row.account_assignment_scope_enabled = account_assignment_scope_enabled
@@ -354,29 +359,6 @@ class ApiKeysRepository:
         parent = await self._session.get(ApiKey, key_id)
         if parent is not None:
             await self._session.refresh(parent, attribute_names=["preferred_group_assignments"])
-
-    async def increment_limit_usage(
-        self,
-        key_id: str,
-        *,
-        model: str,
-        input_tokens: int,
-        output_tokens: int,
-        cost_microdollars: int,
-    ) -> None:
-        limits = await self.get_limits_by_key(key_id)
-        for limit in limits:
-            if limit.model_filter is not None and limit.model_filter != model:
-                continue
-            increment = _compute_increment(limit, input_tokens, output_tokens, cost_microdollars)
-            if increment > 0:
-                await self._session.execute(
-                    update(ApiKeyLimit)
-                    .where(ApiKeyLimit.id == limit.id)
-                    .values(current_value=ApiKeyLimit.current_value + increment)
-                )
-        await self._session.execute(update(ApiKey).where(ApiKey.id == key_id).values(last_used_at=utcnow()))
-        await self._session.commit()
 
     async def reset_limit(self, limit_id: int, *, expected_reset_at: datetime, new_reset_at: datetime) -> bool:
         result = await self._session.execute(
@@ -683,18 +665,6 @@ class ApiKeysRepository:
             cached_input_tokens=cached_sum,
             total_cost_usd=round(float(row.total_cost_usd or 0.0), 6),
         )
-
-
-def _compute_increment(limit: ApiKeyLimit, input_tokens: int, output_tokens: int, cost_microdollars: int) -> int:
-    if limit.limit_type == LimitType.TOTAL_TOKENS:
-        return input_tokens + output_tokens
-    if limit.limit_type == LimitType.INPUT_TOKENS:
-        return input_tokens
-    if limit.limit_type == LimitType.OUTPUT_TOKENS:
-        return output_tokens
-    if limit.limit_type == LimitType.COST_USD:
-        return cost_microdollars
-    return 0
 
 
 def _limit_key(limit: ApiKeyLimit) -> tuple[LimitType, LimitWindow, str | None]:

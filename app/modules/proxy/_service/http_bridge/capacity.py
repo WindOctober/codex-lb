@@ -264,8 +264,7 @@ class _HTTPBridgeCapacityMixin:
             return max(
                 len(session.pending_requests),
                 session.queued_request_count,
-                len(session.discarded_request_accounting)
-                + len(session.anonymous_discarded_request_accounting),
+                len(session.discarded_request_accounting) + len(session.anonymous_discarded_request_accounting),
             )
 
     async def _http_bridge_replacement_busy_count(
@@ -288,6 +287,18 @@ class _HTTPBridgeCapacityMixin:
     ) -> None:
         async with self._http_bridge_lock:
             session.submit_lease_count = max(0, session.submit_lease_count - 1)
+            recovery_probe_unclaimed = session.recovery_probe and session.submit_lease_count == 0
+        if recovery_probe_unclaimed and await self._http_bridge_pending_count(session) == 0:
+            async with self._http_bridge_lock:
+                retire = session.recovery_probe and session.submit_lease_count == 0 and not session.closed
+                if retire:
+                    session.closed = True
+                    session.pending_changed.set()
+            if retire:
+                self._schedule_http_bridge_session_close(
+                    session,
+                    reason="recovery-probe-unclaimed",
+                )
 
     async def _restore_http_bridge_session_after_reconnect(
         self: _HTTPBridgeCapacityService,

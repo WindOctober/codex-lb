@@ -308,6 +308,103 @@ async def test_normalize_public_responses_stream_preserves_remote_compaction_v2_
 
 
 @pytest.mark.asyncio
+async def test_normalize_public_responses_stream_preserves_current_compaction_output_item() -> None:
+    blocks = [
+        block
+        async for block in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(
+                (
+                    'data: {"type":"response.output_item.done","output_index":0,'
+                    '"item":{"id":"cmp_1","type":"compaction","encrypted_content":"enc_current"}}\n\n'
+                ),
+                (
+                    'data: {"type":"response.completed","response":{"id":"resp_1","object":"response",'
+                    '"status":"completed","output":[{"id":"cmp_1","type":"compaction",'
+                    '"encrypted_content":"enc_current"}]}}\n\n'
+                ),
+            )
+        )
+    ]
+
+    assert len(blocks) == 2
+    item_payload = proxy_api_module._parse_sse_payload(blocks[0])
+    assert item_payload is not None
+    assert item_payload["item"] == {
+        "id": "cmp_1",
+        "type": "compaction",
+        "encrypted_content": "enc_current",
+    }
+    terminal_payload = proxy_api_module._parse_sse_payload(blocks[1])
+    assert terminal_payload is not None
+    response = terminal_payload["response"]
+    assert isinstance(response, dict)
+    assert response["output"] == [item_payload["item"]]
+
+
+@pytest.mark.asyncio
+async def test_normalize_public_responses_stream_normalizes_remote_compaction_summary_output_item() -> None:
+    blocks = [
+        block
+        async for block in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(
+                (
+                    'data: {"type":"response.output_item.done","output_index":0,'
+                    '"item":{"id":"cmp_2","type":"compaction_summary",'
+                    '"encrypted_content":"enc_summary","summary_text":"private summary"}}\n\n'
+                ),
+                (
+                    'data: {"type":"response.completed","response":{"id":"resp_2","object":"response",'
+                    '"status":"completed","output":[{"id":"cmp_2","type":"compaction_summary",'
+                    '"encrypted_content":"enc_summary","summary_text":"private summary"}]}}\n\n'
+                ),
+            ),
+            allow_remote_compaction_v2=True,
+        )
+    ]
+
+    assert len(blocks) == 2
+    expected_item = {
+        "id": "cmp_2",
+        "type": "compaction",
+        "encrypted_content": "enc_summary",
+    }
+    item_payload = proxy_api_module._parse_sse_payload(blocks[0])
+    assert item_payload is not None
+    assert item_payload["item"] == expected_item
+    terminal_payload = proxy_api_module._parse_sse_payload(blocks[1])
+    assert terminal_payload is not None
+    response = terminal_payload["response"]
+    assert isinstance(response, dict)
+    assert response["output"] == [expected_item]
+
+
+@pytest.mark.asyncio
+async def test_normalize_public_responses_stream_rejects_malformed_remote_compaction_summary() -> None:
+    blocks = [
+        block
+        async for block in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(
+                (
+                    'data: {"type":"response.completed","response":{"id":"resp_3","object":"response",'
+                    '"status":"completed","output":[{"id":"cmp_3","type":"compaction_summary"}]}}\n\n'
+                )
+            ),
+            allow_remote_compaction_v2=True,
+        )
+    ]
+
+    assert len(blocks) == 1
+    terminal_payload = proxy_api_module._parse_sse_payload(blocks[0])
+    assert terminal_payload is not None
+    assert terminal_payload["type"] == "response.failed"
+    response = terminal_payload["response"]
+    assert isinstance(response, dict)
+    error = response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "invalid_output_item"
+
+
+@pytest.mark.asyncio
 async def test_normalize_public_responses_stream_merges_remote_compaction_v2_item_into_empty_terminal_output() -> None:
     blocks = [
         block
@@ -487,6 +584,34 @@ async def test_collect_responses_payload_preserves_remote_compaction_v2_output_i
             "id": "cc_2",
             "type": "context_compaction",
             "encrypted_content": "enc_2",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_collect_responses_payload_normalizes_remote_compaction_summary_output_item() -> None:
+    result = await proxy_api_module._collect_responses_payload(
+        _iter_blocks(
+            (
+                'data: {"type":"response.output_item.done","output_index":0,'
+                '"item":{"id":"cmp_4","type":"compaction_summary",'
+                '"encrypted_content":"enc_collected","summary_text":"private summary"}}\n\n'
+            ),
+            (
+                'data: {"type":"response.completed","response":{"id":"resp_4","object":"response",'
+                '"status":"completed","output":[]}}\n\n'
+            ),
+        ),
+        allow_remote_compaction_v2=True,
+    )
+
+    body = result.model_dump(mode="json", exclude_none=True)
+    assert body["id"] == "resp_4"
+    assert body["output"] == [
+        {
+            "id": "cmp_4",
+            "type": "compaction",
+            "encrypted_content": "enc_collected",
         }
     ]
 

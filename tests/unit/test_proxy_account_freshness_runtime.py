@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import AsyncContextManager, Literal, cast
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import object_session
 
 from app.core.auth import refresh as refresh_module
 from app.core.auth.refresh import RefreshError
-from app.db.models import ACCOUNT_PROVIDER_API_KEY, ACCOUNT_PROVIDER_OPENAI_OAUTH, Account, AccountStatus
+from app.db.models import (
+    ACCOUNT_PROVIDER_API_KEY,
+    ACCOUNT_PROVIDER_OPENAI_OAUTH,
+    Account,
+    AccountGroupMembership,
+    AccountStatus,
+    Base,
+)
 from app.modules.accounts.auth_manager import AuthManager
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
@@ -219,6 +229,81 @@ async def test_oauth_freshness_uses_canonical_auth_manager_and_refresh_admission
     lease.release()
     assert admission.acquire_token_refresh_calls == 1
     assert force_values == [True]
+
+
+@pytest.mark.asyncio
+async def test_oauth_freshness_freezes_bound_account_before_repository_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    session_maker = async_sessionmaker(engine, expire_on_commit=False)
+    account_id = "persistent-oauth-account"
+
+    async with session_maker() as session:
+        account = _account(ACCOUNT_PROVIDER_OPENAI_OAUTH)
+        account.id = account_id
+        account.kyc_enabled = True
+        account.group_memberships = [
+            AccountGroupMembership(account_id=account_id, group_name="classified"),
+        ]
+        session.add(account)
+        await session.commit()
+
+    rolled_back = False
+
+    @asynccontextmanager
+    async def repository_factory() -> AsyncIterator[ProxyRepositories]:
+        nonlocal rolled_back
+        session = session_maker()
+        try:
+            yield ProxyRepositories(
+                accounts=AccountsRepository(session),
+                usage=UsageRepository(session),
+                request_logs=RequestLogsRepository(session),
+                sticky_sessions=StickySessionsRepository(session),
+                api_keys=ApiKeysRepository(session),
+                additional_usage=AdditionalUsageRepository(session),
+            )
+        finally:
+            if session.in_transaction():
+                await session.rollback()
+                rolled_back = True
+            await session.close()
+
+    async def return_bound_account(
+        manager: AuthManager,
+        target: Account,
+        *,
+        force: bool = False,
+        deactivate_on_permanent_error: bool = True,
+    ) -> Account:
+        del force, deactivate_on_permanent_error
+        loaded = await manager._repo.get_by_id(target.id)
+        assert loaded is not None
+        assert object_session(loaded) is not None
+        return loaded
+
+    monkeypatch.setattr(AuthManager, "ensure_fresh", return_bound_account)
+    service = _FakeService(repository_factory, _RecordingWorkAdmission())
+    selected_account = _account(ACCOUNT_PROVIDER_OPENAI_OAUTH)
+    selected_account.id = account_id
+
+    try:
+        refreshed = await service._ensure_fresh(
+            selected_account,
+            force=True,
+        )
+    finally:
+        await engine.dispose()
+
+    assert rolled_back is True
+    assert object_session(refreshed) is None
+    assert refreshed.id == account_id
+    assert refreshed.kyc_enabled is True
+    assert refreshed.access_token_encrypted == b"encrypted-access-token"
+    assert [membership.group_name for membership in refreshed.group_memberships] == ["classified"]
 
 
 @pytest.mark.asyncio

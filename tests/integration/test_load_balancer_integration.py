@@ -36,6 +36,48 @@ async def _repo_factory() -> AsyncIterator[ProxyRepositories]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"])
+@pytest.mark.parametrize("blocked_by", [None, "quota", "kyc", "group"])
+async def test_promax_model_and_group_selection_retains_routing_checks(db_setup, model, blocked_by):
+    encryptor = TokenEncryptor()
+    now = utcnow()
+    account = Account(
+        id="acc_promax",
+        email="promax@example.com",
+        plan_type="promax",
+        access_token_encrypted=encryptor.encrypt("access"),
+        refresh_token_encrypted=encryptor.encrypt("refresh"),
+        id_token_encrypted=encryptor.encrypt("id"),
+        last_refresh=now,
+        status=AccountStatus.ACTIVE,
+        kyc_enabled=False,
+    )
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(account)
+        await UsageRepository(session).add_entry(
+            account_id=account.id,
+            used_percent=100.0 if blocked_by == "quota" else 0.0,
+            window="secondary",
+            reset_at=int(now.replace(tzinfo=timezone.utc).timestamp()) + 7200,
+            window_minutes=10080,
+        )
+
+    selection = await LoadBalancer(_repo_factory).select_account(
+        model=model,
+        allowed_groups={"plus"} if blocked_by == "group" else {"pro"},
+        routing_strategy="least_loaded",
+        kyc_requirement="required" if blocked_by == "kyc" else "any",
+        kyc_routing_enforcement_enabled=True,
+    )
+    if blocked_by is not None:
+        assert selection.account is None
+    else:
+        assert selection.account is not None
+        assert selection.account.id == account.id
+        assert selection.account.plan_type == "promax"
+
+
+@pytest.mark.asyncio
 async def test_load_balancer_skips_secondary_quota(db_setup):
     encryptor = TokenEncryptor()
     now = utcnow()

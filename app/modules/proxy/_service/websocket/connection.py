@@ -306,6 +306,7 @@ class _WebSocketConnectionMixin:
                 api_key=api_key,
                 sticky_key=sticky_key,
                 sticky_kind=sticky_kind,
+                legacy_sticky_key=request_state.affinity_policy.legacy_sticky_key,
                 reallocate_sticky=reallocate_sticky,
                 sticky_max_age_seconds=sticky_max_age_seconds,
                 prefer_earlier_reset_accounts=prefer_earlier_reset,
@@ -314,6 +315,9 @@ class _WebSocketConnectionMixin:
                 exclude_account_ids=exclude_account_ids,
                 preferred_account_id=preferred_account_id,
                 required_upstream_wire_api=required_upstream_wire_api,
+                sticky_tenant_id=request_state.affinity_policy.tenant_id,
+                codex_session_policy_id=request_state.affinity_policy.session_policy_id,
+                codex_turn_risk_verdict=request_state.affinity_policy.turn_risk_verdict,
             )
         except ProxyResponseError as exc:
             if _is_proxy_budget_exhausted_error(exc):

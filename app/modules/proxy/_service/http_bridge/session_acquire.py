@@ -11,7 +11,7 @@ from app.core import shutdown as shutdown_state
 from app.core.clients.proxy import ProxyResponseError
 from app.core.config.settings import Settings
 from app.core.errors import openai_error
-from app.db.models import AccountStatus
+from app.db.models import Account, AccountStatus
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy._service.affinity import (
     _extract_model_class,
@@ -37,6 +37,7 @@ from app.modules.proxy._service.http_bridge.ownership import (
 )
 from app.modules.proxy._service.http_bridge.policy import (
     _http_bridge_session_allows_api_key,
+    _http_bridge_session_codex_policy_conflict,
     _http_bridge_session_matches_preferred_account,
     _http_bridge_soft_prompt_cache_busy_parallel_allowed,
 )
@@ -109,6 +110,17 @@ class _HTTPBridgeAcquireTrace:
         )
 
 
+def _http_bridge_codex_policy_conflict_error() -> ProxyResponseError:
+    return ProxyResponseError(
+        409,
+        openai_error(
+            "codex_session_account_class_conflict",
+            "Codex session continuity conflicts with its established KYC routing class.",
+            error_type="invalid_request_error",
+        ),
+    )
+
+
 class _HTTPBridgeSessionAcquireService(Protocol):
     _http_bridge_inflight_sessions: dict[_HTTPBridgeSessionKey, asyncio.Future[_HTTPBridgeSession]]
     _http_bridge_lock: anyio.Lock
@@ -117,6 +129,8 @@ class _HTTPBridgeSessionAcquireService(Protocol):
     _http_bridge_turn_state_index: dict[tuple[str, str | None], _HTTPBridgeSessionKey]
     _proxy_cleanup_tasks: set[asyncio.Task[None]]
     _ring_membership: RingMembershipService | None
+
+    async def _load_current_codex_session_account(self, account_id: str) -> Account: ...
 
     async def _get_or_create_http_bridge_session(
         self,
@@ -171,6 +185,7 @@ class _HTTPBridgeSessionAcquireService(Protocol):
         previous_response_id: str | None,
         request_model: str | None,
         required_upstream_wire_api: str | None = None,
+        incoming_affinity: _AffinityPolicy | None = None,
     ) -> bool: ...
 
     @staticmethod
@@ -497,7 +512,7 @@ class _HTTPBridgeSessionAcquireMixin:
                 existing = self._http_bridge_sessions.get(key)
                 if existing is not None:
                     skip_registration_gate = True
-                elif incoming_turn_state is not None:
+                elif incoming_turn_state is not None and affinity.session_policy_id is None:
                     alias_index_key = _http_bridge_turn_state_alias_key(incoming_turn_state, api_key_id)
                     alias_key = self._http_bridge_turn_state_index.get(alias_index_key)
                     if alias_key is not None and alias_key in self._http_bridge_sessions:
@@ -609,6 +624,7 @@ class _HTTPBridgeSessionAcquireMixin:
                 elif (
                     incoming_turn_state is not None
                     and forwarded_affinity is None
+                    and affinity.session_policy_id is None
                     and not preserve_durable_canonical_key
                 ):
                     alias_index_key = _http_bridge_turn_state_alias_key(incoming_turn_state, api_key_id)
@@ -732,6 +748,13 @@ class _HTTPBridgeSessionAcquireMixin:
                     continue
 
                 existing = self._http_bridge_sessions.get(key)
+                if existing is not None and not existing.closed and affinity.session_policy_id is not None:
+                    existing.account = await self._load_current_codex_session_account(existing.account.id)
+                    if _http_bridge_session_codex_policy_conflict(
+                        session=existing,
+                        incoming_affinity=affinity,
+                    ):
+                        raise _http_bridge_codex_policy_conflict_error()
                 if (
                     existing is not None
                     and not existing.closed
@@ -744,6 +767,7 @@ class _HTTPBridgeSessionAcquireMixin:
                         previous_response_id=previous_response_id,
                         request_model=request_model,
                         required_upstream_wire_api=affinity.required_upstream_wire_api,
+                        incoming_affinity=affinity,
                     )
                     and _http_bridge_session_matches_preferred_account(
                         session=existing,
@@ -762,6 +786,21 @@ class _HTTPBridgeSessionAcquireMixin:
                         existing,
                         request_model=request_model,
                     )
+                    if local_reuse_decision != "reject" and affinity.session_policy_id is not None:
+                        existing_busy_count = await self._http_bridge_replacement_busy_count(existing)
+                        if existing_busy_count > 0:
+                            parallel_key = self._http_bridge_busy_parallel_replacement_key_locked(
+                                key=key,
+                                session=existing,
+                                busy_count=existing_busy_count,
+                                max_sessions=max_sessions,
+                                incoming_turn_state=incoming_turn_state,
+                                previous_response_id=previous_response_id,
+                            )
+                            if parallel_key is not None:
+                                forced_bridge_key = parallel_key
+                                durable_lookup = None
+                                continue
                     if local_reuse_decision != "reject" and not request_budget_full:
                         existing.api_key = api_key
                         existing.request_model = request_model
@@ -897,6 +936,19 @@ class _HTTPBridgeSessionAcquireMixin:
                         if (
                             previous_session is not None
                             and not previous_session.closed
+                            and affinity.session_policy_id is not None
+                        ):
+                            previous_session.account = await self._load_current_codex_session_account(
+                                previous_session.account.id
+                            )
+                            if _http_bridge_session_codex_policy_conflict(
+                                session=previous_session,
+                                incoming_affinity=affinity,
+                            ):
+                                raise _http_bridge_codex_policy_conflict_error()
+                        if (
+                            previous_session is not None
+                            and not previous_session.closed
                             and previous_session.account.status == AccountStatus.ACTIVE
                             and self._http_bridge_session_reusable_for_request_compatible(
                                 session=previous_session,
@@ -905,6 +957,7 @@ class _HTTPBridgeSessionAcquireMixin:
                                 previous_response_id=previous_response_id,
                                 request_model=request_model,
                                 required_upstream_wire_api=affinity.required_upstream_wire_api,
+                                incoming_affinity=affinity,
                             )
                             and not self._http_bridge_session_request_budget_full(
                                 previous_session,
@@ -1123,6 +1176,13 @@ class _HTTPBridgeSessionAcquireMixin:
                     raise
                 if session is None:
                     continue
+                if not session.closed and affinity.session_policy_id is not None:
+                    session.account = await self._load_current_codex_session_account(session.account.id)
+                    if _http_bridge_session_codex_policy_conflict(
+                        session=session,
+                        incoming_affinity=affinity,
+                    ):
+                        raise _http_bridge_codex_policy_conflict_error()
                 inflight_reuse_rejected = False
                 if (
                     not session.closed
@@ -1135,6 +1195,7 @@ class _HTTPBridgeSessionAcquireMixin:
                         previous_response_id=previous_response_id,
                         request_model=request_model,
                         required_upstream_wire_api=affinity.required_upstream_wire_api,
+                        incoming_affinity=affinity,
                     )
                     and _http_bridge_session_matches_preferred_account(
                         session=session,
@@ -1236,10 +1297,11 @@ class _HTTPBridgeSessionAcquireMixin:
                     request_deadline_at=request_deadline_at,
                 )
                 trace.create_session_ms += _elapsed_ms(create_session_started_at, time.monotonic()) or 0
-                await self._claim_durable_http_bridge_session(
-                    created_session,
-                    allow_takeover=allow_durable_takeover,
-                )
+                if not created_session.recovery_probe:
+                    await self._claim_durable_http_bridge_session(
+                        created_session,
+                        allow_takeover=allow_durable_takeover,
+                    )
                 if request_deadline_at is not None and _remaining_budget_seconds(request_deadline_at) <= 0:
                     _raise_proxy_budget_exhausted()
                 async with self._http_bridge_lock:
@@ -1248,10 +1310,14 @@ class _HTTPBridgeSessionAcquireMixin:
                     current_future = self._http_bridge_inflight_sessions.get(key)
                     if current_future is inflight_future:
                         self._http_bridge_inflight_sessions.pop(key, None)
-                        self._http_bridge_sessions[key] = created_session
-                        session_registered = True
-                        if inflight_future is not None and not inflight_future.done():
-                            inflight_future.set_result(created_session)
+                        if created_session.recovery_probe:
+                            if inflight_future is not None and not inflight_future.done():
+                                inflight_future.cancel()
+                        else:
+                            self._http_bridge_sessions[key] = created_session
+                            session_registered = True
+                            if inflight_future is not None and not inflight_future.done():
+                                inflight_future.set_result(created_session)
             except BaseException as exc:
                 async with self._http_bridge_lock:
                     current_future = self._http_bridge_inflight_sessions.get(key)
@@ -1303,5 +1369,16 @@ class _HTTPBridgeSessionAcquireMixin:
                 preferred_account_id=preferred_account_id,
                 require_preferred_account=require_preferred_account,
             )
-            async with self._http_bridge_lock:
-                return self._acquire_http_bridge_submit_lease_locked(created_session)
+            try:
+                async with self._http_bridge_lock:
+                    acquired_session = self._acquire_http_bridge_submit_lease_locked(created_session)
+            except BaseException:
+                if created_session.recovery_probe:
+                    created_session.closed = True
+                    created_session.pending_changed.set()
+                    self._schedule_http_bridge_session_close(
+                        created_session,
+                        reason="recovery-probe-acquisition-abandoned",
+                    )
+                raise
+            return acquired_session

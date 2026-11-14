@@ -4,6 +4,7 @@ from datetime import datetime
 
 from pydantic import Field
 
+from app.db.models import CodexRiskRoutingMode
 from app.modules.shared.schemas import DashboardModel
 
 
@@ -36,6 +37,7 @@ class ApiKeyCreateRequest(DashboardModel):
     enforced_reasoning_effort: str | None = Field(default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh)$")
     enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|fast)$")
     kyc_only: bool = False
+    codex_risk_routing_mode: CodexRiskRoutingMode = CodexRiskRoutingMode.CLASSIFY_ONCE
     allowed_groups: list[str] | None = None
     preferred_groups: list[GroupPreference] | None = None
     weekly_token_limit: int | None = Field(default=None, ge=1)
@@ -50,6 +52,7 @@ class ApiKeyUpdateRequest(DashboardModel):
     enforced_reasoning_effort: str | None = Field(default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh)$")
     enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|fast)$")
     kyc_only: bool | None = None
+    codex_risk_routing_mode: CodexRiskRoutingMode | None = None
     allowed_groups: list[str] | None = None
     preferred_groups: list[GroupPreference] | None = None
     weekly_token_limit: int | None = Field(default=None, ge=1)
@@ -76,6 +79,7 @@ class ApiKeyResponse(DashboardModel):
     enforced_reasoning_effort: str | None
     enforced_service_tier: str | None
     kyc_only: bool = False
+    codex_risk_routing_mode: CodexRiskRoutingMode = CodexRiskRoutingMode.CLASSIFY_ONCE
     allowed_groups: list[str] = Field(default_factory=list)
     preferred_groups: list[GroupPreference] = Field(default_factory=list)
     expires_at: datetime | None

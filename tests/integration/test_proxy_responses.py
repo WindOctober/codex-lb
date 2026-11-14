@@ -281,8 +281,16 @@ async def test_v1_responses_previous_response_not_found_without_http_bridge_and_
         if False:
             yield ""
 
-    async def fake_resolve_owner(self, *, previous_response_id, api_key, session_id, surface):
-        del self, previous_response_id, api_key, session_id, surface
+    async def fake_resolve_owner(
+        self,
+        *,
+        previous_response_id,
+        api_key,
+        session_id,
+        surface,
+        strict_session_scope=False,
+    ):
+        del self, previous_response_id, api_key, session_id, surface, strict_session_scope
         return None
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)

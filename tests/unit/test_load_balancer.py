@@ -6,19 +6,52 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
+from app.core.account_groups import account_builtin_group_names
 from app.core.balancer import (
+    HEALTH_TIER_HEALTHY,
+    HEALTH_TIER_PROBING,
     AccountState,
+    RoutingStrategy,
     handle_permanent_failure,
     handle_quota_exceeded,
     handle_rate_limit,
     select_account,
 )
+from app.core.balancer.logic import _fallback_secondary_capacity_credits
+from app.core.config.settings import Settings
+from app.core.usage import capacity_for_plan
 from app.core.usage.quota import apply_usage_quota
-from app.db.models import Account, AccountStatus, UsageHistory
-from app.modules.proxy.load_balancer import RuntimeState, _state_from_account
+from app.db.models import ACCOUNT_PROVIDER_OPENAI_OAUTH, Account, AccountStatus, UsageHistory
+from app.modules.proxy.helpers import _plan_type_for_accounts
+from app.modules.proxy.load_balancer import RuntimeState, _filter_accounts_for_allowed_groups, _state_from_account
 
 pytestmark = pytest.mark.unit
+
+
+def test_promax_preserves_kyc_and_pro_group_routing() -> None:
+    promax = Account(id="promax", email="promax@example.com", plan_type="promax", kyc_enabled=True)
+    free = Account(id="free", email="free@example.com", plan_type="free", kyc_enabled=False)
+    assert account_builtin_group_names(promax) == {"pro", "kyc"}
+    assert _filter_accounts_for_allowed_groups([promax, free], frozenset({"pro"})) == [promax]
+    assert _filter_accounts_for_allowed_groups([promax, free], frozenset({"general"})) == [free]
+
+
+def test_promax_balancer_and_usage_plan_do_not_fall_back_to_free() -> None:
+    promax = Account(id="promax", email="promax@example.com", plan_type="promax")
+    free = Account(id="free", email="free@example.com", plan_type="free")
+    pro = Account(id="pro", email="pro@example.com", plan_type="pro")
+    assert _fallback_secondary_capacity_credits("promax") == capacity_for_plan("pro", "secondary")
+    assert _plan_type_for_accounts([promax]) == "promax"
+    assert _plan_type_for_accounts([free, promax, pro]) == "promax"
+
+
+def test_probe_interval_setting_is_positive_and_finite() -> None:
+    assert Settings().probe_interval_seconds == 30.0
+    for invalid in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValidationError):
+            Settings(probe_interval_seconds=invalid)
 
 
 def test_select_account_picks_lowest_used_percent():
@@ -29,6 +62,94 @@ def test_select_account_picks_lowest_used_percent():
     result = select_account(states, routing_strategy="usage_weighted")
     assert result.account is not None
     assert result.account.account_id == "b"
+
+
+def test_select_account_least_loaded_stays_in_starred_pool_below_pressure_threshold() -> None:
+    states = [
+        AccountState(
+            "busy-starred",
+            AccountStatus.ACTIVE,
+            used_percent=0.0,
+            secondary_used_percent=0.0,
+            primary_drain_priority_enabled=True,
+            active_load_ratio=0.5,
+        ),
+        AccountState(
+            "idle",
+            AccountStatus.ACTIVE,
+            used_percent=40.0,
+            secondary_used_percent=40.0,
+            active_load_ratio=0.0,
+        ),
+    ]
+
+    result = select_account(states, routing_strategy="least_loaded")
+
+    assert result.account is not None
+    assert result.account.account_id == "busy-starred"
+
+
+def test_select_account_least_loaded_expands_pool_when_starred_pressure_is_high() -> None:
+    states = [
+        AccountState(
+            "busy-starred",
+            AccountStatus.ACTIVE,
+            primary_drain_priority_enabled=True,
+            active_load_ratio=0.9,
+        ),
+        AccountState("idle", AccountStatus.ACTIVE, active_load_ratio=0.0),
+    ]
+
+    result = select_account(states, routing_strategy="least_loaded")
+
+    assert result.account is not None
+    assert result.account.account_id == "idle"
+
+
+def test_select_account_least_loaded_rotates_equal_load_by_last_selection() -> None:
+    states = [
+        AccountState(
+            "recent",
+            AccountStatus.ACTIVE,
+            secondary_used_percent=0.0,
+            last_selected_at=200.0,
+            active_load_ratio=0.0,
+        ),
+        AccountState(
+            "older",
+            AccountStatus.ACTIVE,
+            secondary_used_percent=80.0,
+            last_selected_at=100.0,
+            active_load_ratio=0.0,
+        ),
+    ]
+
+    result = select_account(states, routing_strategy="least_loaded")
+
+    assert result.account is not None
+    assert result.account.account_id == "older"
+
+
+def test_select_account_least_loaded_preserves_claimed_recovery_probe() -> None:
+    states = [
+        AccountState("idle", AccountStatus.ACTIVE, active_load_ratio=0.0),
+        AccountState(
+            "probe",
+            AccountStatus.ACTIVE,
+            health_tier=HEALTH_TIER_PROBING,
+            active_load_ratio=1.0,
+        ),
+    ]
+
+    result = select_account(
+        states,
+        routing_strategy="least_loaded",
+        claimed_probe_account_id="probe",
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "probe"
+    assert result.recovery_probe is True
 
 
 def test_select_account_prefers_earlier_secondary_reset_bucket():
@@ -185,6 +306,120 @@ def test_select_account_starred_priority_runs_before_strategy(routing_strategy):
 
     assert result.account is not None
     assert result.account.account_id == "starred"
+
+
+@pytest.mark.parametrize(
+    "routing_strategy",
+    ["usage_weighted", "capacity_weighted", "high_waterline", "primary_drain"],
+)
+def test_select_account_non_kyc_preference_within_healthy_tier_precedes_kyc_strategy_winners(
+    routing_strategy: RoutingStrategy,
+) -> None:
+    states = [
+        AccountState(
+            "kyc-starred",
+            AccountStatus.ACTIVE,
+            used_percent=0.0,
+            secondary_used_percent=0.0,
+            primary_drain_priority_enabled=True,
+            kyc_enabled=True,
+            health_tier=HEALTH_TIER_HEALTHY,
+        ),
+        AccountState(
+            "non-kyc",
+            AccountStatus.ACTIVE,
+            used_percent=90.0,
+            secondary_used_percent=90.0,
+            kyc_enabled=False,
+            health_tier=HEALTH_TIER_HEALTHY,
+        ),
+    ]
+
+    result = select_account(
+        states,
+        routing_strategy=routing_strategy,
+        deterministic_probe=True,
+        prefer_non_kyc=True,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "non-kyc"
+
+
+def test_select_account_non_kyc_preference_does_not_cross_health_tiers() -> None:
+    states = [
+        AccountState(
+            "healthy-kyc",
+            AccountStatus.ACTIVE,
+            used_percent=90.0,
+            kyc_enabled=True,
+            health_tier=HEALTH_TIER_HEALTHY,
+        ),
+        AccountState(
+            "probing-non-kyc",
+            AccountStatus.ACTIVE,
+            used_percent=0.0,
+            kyc_enabled=False,
+            health_tier=HEALTH_TIER_PROBING,
+        ),
+    ]
+
+    result = select_account(states, prefer_non_kyc=True)
+
+    assert result.account is not None
+    assert result.account.account_id == "healthy-kyc"
+    assert result.recovery_probe is False
+
+
+def test_select_account_claimed_probe_precedes_non_kyc_health_tier_preference() -> None:
+    states = [
+        AccountState(
+            "healthy-non-kyc",
+            AccountStatus.ACTIVE,
+            kyc_enabled=False,
+            health_tier=HEALTH_TIER_HEALTHY,
+        ),
+        AccountState(
+            "probing-kyc",
+            AccountStatus.ACTIVE,
+            kyc_enabled=True,
+            health_tier=HEALTH_TIER_PROBING,
+        ),
+    ]
+
+    result = select_account(
+        states,
+        prefer_non_kyc=True,
+        claimed_probe_account_id="probing-kyc",
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "probing-kyc"
+    assert result.recovery_probe is True
+
+
+def test_select_account_non_kyc_preference_falls_back_to_available_kyc() -> None:
+    now = 1_700_000_000.0
+    states = [
+        AccountState(
+            "non-kyc-limited",
+            AccountStatus.RATE_LIMITED,
+            used_percent=100.0,
+            reset_at=int(now + 300),
+            kyc_enabled=False,
+        ),
+        AccountState(
+            "kyc-available",
+            AccountStatus.ACTIVE,
+            used_percent=50.0,
+            kyc_enabled=True,
+        ),
+    ]
+
+    result = select_account(states, now=now, prefer_non_kyc=True)
+
+    assert result.account is not None
+    assert result.account.account_id == "kyc-available"
 
 
 def test_select_account_starred_priority_runs_before_reset_primer():
@@ -869,6 +1104,26 @@ def test_state_from_account_override_still_enforces_weekly_quota() -> None:
     assert state.status == AccountStatus.QUOTA_EXCEEDED
 
 
+def test_state_from_account_high_weekly_usage_remains_healthy() -> None:
+    account = _make_test_account()
+    secondary = _make_test_usage(
+        window="secondary",
+        used_percent=96.0,
+        window_minutes=10080,
+    )
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=None,
+        secondary_entry=secondary,
+        runtime=RuntimeState(),
+    )
+
+    assert state.status == AccountStatus.ACTIVE
+    assert state.secondary_used_percent == 96.0
+    assert state.health_tier == HEALTH_TIER_HEALTHY
+
+
 def test_state_from_account_weekly_primary_is_not_treated_as_five_hour_limit() -> None:
     account = _make_test_account()
     weekly_primary = _make_test_usage(
@@ -1221,7 +1476,6 @@ def test_state_from_account_uses_configured_drain_primary_threshold(monkeypatch)
         lambda: SimpleNamespace(
             soft_drain_enabled=True,
             drain_primary_threshold_pct=75.0,
-            drain_secondary_threshold_pct=90.0,
             drain_error_window_seconds=60.0,
             drain_error_count_threshold=2,
             probe_quiet_seconds=60.0,
@@ -1256,7 +1510,6 @@ def test_state_from_account_uses_configured_probe_quiet_seconds(monkeypatch):
         lambda: SimpleNamespace(
             soft_drain_enabled=True,
             drain_primary_threshold_pct=85.0,
-            drain_secondary_threshold_pct=90.0,
             drain_error_window_seconds=60.0,
             drain_error_count_threshold=2,
             probe_quiet_seconds=10.0,
@@ -1314,6 +1567,8 @@ def test_error_backoff_does_not_reset_when_still_active():
     )
     result = select_account([state], now=now)
     assert result.account is None
+    assert result.error_message == "Accounts are temporarily unavailable. Try again in 60s"
+    assert result.retry_after_seconds == pytest.approx(60.0)
     assert state.error_count == 5
 
 
@@ -1336,6 +1591,136 @@ def test_error_backoff_expired_account_does_not_immediately_relock():
     result2 = select_account([state], now=now + 2)
     assert result2.account is not None
     assert result2.account.account_id == "a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED],
+)
+async def test_structural_non_kyc_candidate_includes_recoverable_statuses(
+    status: AccountStatus,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.modules.proxy.load_balancer import LoadBalancer
+
+    account = _make_test_account("recoverable-non-kyc", status=status)
+    account.kyc_enabled = False
+    repos = MagicMock()
+    repos.accounts.list_accounts = AsyncMock(return_value=[account])
+    repos.__aenter__ = AsyncMock(return_value=repos)
+    repos.__aexit__ = AsyncMock(return_value=None)
+    balancer = LoadBalancer(repo_factory=lambda: repos)
+
+    assert await balancer.has_structurally_eligible_non_kyc_account() is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [AccountStatus.PAUSED, AccountStatus.DEACTIVATED])
+async def test_structural_non_kyc_candidate_excludes_administratively_disabled_statuses(
+    status: AccountStatus,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.modules.proxy.load_balancer import LoadBalancer
+
+    disabled = _make_test_account("disabled-non-kyc", status=status)
+    disabled.kyc_enabled = False
+    kyc = _make_test_account("active-kyc")
+    kyc.kyc_enabled = True
+    repos = MagicMock()
+    repos.accounts.list_accounts = AsyncMock(return_value=[disabled, kyc])
+    repos.__aenter__ = AsyncMock(return_value=repos)
+    repos.__aexit__ = AsyncMock(return_value=None)
+    balancer = LoadBalancer(repo_factory=lambda: repos)
+
+    assert await balancer.has_structurally_eligible_non_kyc_account() is False
+
+
+@pytest.mark.asyncio
+async def test_structural_non_kyc_candidate_honors_account_scope_and_wire_capability() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.modules.proxy.load_balancer import LoadBalancer
+
+    non_kyc = _make_test_account("scoped-non-kyc")
+    non_kyc.kyc_enabled = False
+    non_kyc.provider_kind = ACCOUNT_PROVIDER_OPENAI_OAUTH
+    repos = MagicMock()
+    repos.accounts.list_accounts = AsyncMock(return_value=[non_kyc])
+    repos.__aenter__ = AsyncMock(return_value=repos)
+    repos.__aexit__ = AsyncMock(return_value=None)
+    balancer = LoadBalancer(repo_factory=lambda: repos)
+
+    assert (
+        await balancer.has_structurally_eligible_non_kyc_account(
+            account_ids={"different-account"},
+        )
+        is False
+    )
+    assert (
+        await balancer.has_structurally_eligible_non_kyc_account(
+            allowed_groups={"pro"},
+        )
+        is False
+    )
+    assert (
+        await balancer.has_structurally_eligible_non_kyc_account(
+            allowed_groups={"plus"},
+        )
+        is True
+    )
+    assert (
+        await balancer.has_structurally_eligible_non_kyc_account(
+            required_upstream_wire_api="responses",
+        )
+        is False
+    )
+    assert (
+        await balancer.has_structurally_eligible_non_kyc_account(
+            account_ids={non_kyc.id},
+            required_upstream_wire_api="codex",
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_structural_non_kyc_candidate_is_evaluated_before_repository_context_closes() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.modules.proxy.load_balancer import LoadBalancer
+
+    class ContextBoundAccount(SimpleNamespace):
+        def __getattribute__(self, name: str) -> object:
+            if name in {"id", "provider_kind", "plan_type", "status", "kyc_enabled"} and object.__getattribute__(
+                self, "closed"
+            ):
+                raise RuntimeError("account attributes are detached")
+            return super().__getattribute__(name)
+
+    account = ContextBoundAccount(
+        closed=False,
+        id="context-bound-non-kyc",
+        provider_kind=ACCOUNT_PROVIDER_OPENAI_OAUTH,
+        plan_type="plus",
+        status=AccountStatus.ACTIVE,
+        kyc_enabled=False,
+        group_memberships=[],
+    )
+    repos = MagicMock()
+    repos.accounts.list_accounts = AsyncMock(return_value=[account])
+    repos.__aenter__ = AsyncMock(return_value=repos)
+
+    async def close_context(*_args: object) -> None:
+        account.closed = True
+
+    repos.__aexit__ = AsyncMock(side_effect=close_context)
+    balancer = LoadBalancer(repo_factory=lambda: repos)
+
+    assert await balancer.has_structurally_eligible_non_kyc_account() is True
+    assert account.closed is True
 
 
 @pytest.mark.asyncio

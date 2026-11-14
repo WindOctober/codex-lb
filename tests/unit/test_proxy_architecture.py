@@ -86,6 +86,11 @@ REQUIRED_FACADE_NAMES = {
 }
 
 REMOVED_PROXY_REDUNDANT_NAMES = {
+    "_effective_service_tier",
+    "_message_mentions_previous_response_id",
+    "_monotonic_age_ms",
+    "_preferred_http_bridge_reconnect_turn_state",
+    "_service_tier_from_compact_payload",
     "_TEXT_DELTA_EVENT_TYPES",
     "_account_supports_http_bridge_request_model",
     "_call_core_compact_responses",
@@ -346,7 +351,6 @@ MOVED_CONCURRENCY_METHODS = {
 MOVED_CONTINUITY_METHODS = {
     "_durable_account_binding",
     "_remember_websocket_previous_response_owner",
-    "_remember_websocket_previous_response_owner_miss",
     "_resolve_websocket_previous_response_owner",
 }
 

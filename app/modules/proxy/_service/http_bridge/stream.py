@@ -58,6 +58,7 @@ from app.modules.proxy._service.observability import (
     _record_bridge_reattach,
 )
 from app.modules.proxy._service.service_tier import _normalize_service_tier_value
+from app.modules.proxy._service.session_routing import _CodexSessionRoute
 from app.modules.proxy._service.support import (
     _REQUEST_TRANSPORT_HTTP,
     _AffinityPolicy,
@@ -326,6 +327,31 @@ class _HTTPBridgeStreamService(Protocol):
     _http_bridge_sessions: dict[_HTTPBridgeSessionKey, _HTTPBridgeSession]
     _proxy_cleanup_tasks: set[asyncio.Task[None]]
 
+    async def _resolve_codex_session_route(
+        self,
+        payload: ResponsesRequest,
+        headers: Mapping[str, str],
+        *,
+        codex_session_affinity: bool,
+        api_key: ApiKeyData | None,
+        request_deadline_at: float,
+        classify_new_user_turn: bool,
+        client_metadata: Mapping[str, JsonValue] | None = None,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _begin_codex_session_inference(
+        self,
+        route: _CodexSessionRoute | None,
+    ) -> _CodexSessionRoute | None: ...
+
+    async def _complete_codex_session_inference(
+        self,
+        *,
+        thread_activity_id: str | None,
+        turn_identity_key: str | None,
+        activity_generation: int | None,
+    ) -> None: ...
+
     def _detach_http_bridge_session_indexes_locked(self, session: _HTTPBridgeSession) -> bool: ...
 
     def _schedule_websocket_reservation_release(
@@ -381,6 +407,7 @@ class _HTTPBridgeStreamService(Protocol):
         api_key: ApiKeyData | None,
         session_id: str | None = None,
         surface: str,
+        strict_session_scope: bool = False,
     ) -> str | None: ...
 
     @overload
@@ -633,6 +660,14 @@ class _HTTPBridgeStreamMixin:
         incoming_turn_state_header = _sticky_key_from_turn_state_header(headers) if not forwarded_request else None
         incoming_session_header = _sticky_key_from_session_header(headers) if not forwarded_request else None
         had_prompt_cache_key = _prompt_cache_key_from_request_model(payload) is not None
+        session_route = await self._resolve_codex_session_route(
+            payload,
+            headers,
+            codex_session_affinity=codex_session_affinity,
+            api_key=api_key,
+            request_deadline_at=request_deadline_at,
+            classify_new_user_turn=True,
+        )
         affinity = _sticky_key_for_responses_request(
             payload,
             headers,
@@ -642,6 +677,14 @@ class _HTTPBridgeStreamMixin:
             sticky_threads_enabled=dashboard_settings.sticky_threads_enabled,
             settings=runtime_settings,
             api_key=api_key,
+            session_identity=session_route.identity if session_route is not None else None,
+            session_policy_id=session_route.session_policy_id if session_route is not None else None,
+            turn_risk_verdict=(
+                session_route.turn_risk_verdict.value
+                if session_route is not None and session_route.turn_risk_verdict is not None
+                else None
+            ),
+            session_routing_class=(session_route.routing_class.value if session_route is not None else None),
         )
         sticky_key_source = "none"
         if affinity.kind == StickySessionKind.CODEX_SESSION:
@@ -688,6 +731,19 @@ class _HTTPBridgeStreamMixin:
         except Exception:
             logger.warning("Durable bridge lookup failed; falling back to non-durable request handling", exc_info=True)
             durable_lookup = None
+        if (
+            affinity.session_policy_id is not None
+            and durable_lookup is not None
+            and (
+                durable_lookup.canonical_kind != bridge_session_key.affinity_kind
+                or durable_lookup.canonical_key != bridge_session_key.affinity_key
+            )
+        ):
+            logger.info(
+                "Ignoring durable bridge alias outside canonical Codex session policy request_id=%s",
+                request_id,
+            )
+            durable_lookup = None
         durable_account_binding = await _await_http_bridge_startup_before_deadline(
             lambda: self._durable_account_binding(
                 durable_lookup,
@@ -701,11 +757,13 @@ class _HTTPBridgeStreamMixin:
         fresh_upstream_request_text: str | None = None
         durable_full_resend_anchor_count: int | None = None
         durable_full_resend_anchor_fingerprint: str | None = None
+        skip_cross_transport_durable_anchor = False
         if durable_lookup is not None:
             bridge_session_key = _HTTPBridgeSessionKey(
                 durable_lookup.canonical_kind,
                 durable_lookup.canonical_key,
                 bridge_session_key.api_key_id,
+                bridge_session_key.strength if affinity.session_policy_id is not None else None,
             )
             live_local_session_exists = await _await_http_bridge_startup_before_deadline(
                 lambda: self._http_bridge_has_live_local_session(
@@ -726,9 +784,25 @@ class _HTTPBridgeStreamMixin:
                 stored_count=durable_lookup.latest_input_item_count or 0,
                 stored_fingerprint=durable_lookup.latest_input_full_fingerprint,
             )
+            skip_cross_transport_durable_anchor = (
+                affinity.session_policy_id is not None
+                and not live_local_session_exists
+                and not forwards_to_active_owner
+                and _http_bridge_payload_looks_like_full_resend(payload)
+            )
+            if skip_cross_transport_durable_anchor:
+                _log_http_bridge_event(
+                    "durable_anchor_skipped_new_transport_full_resend",
+                    bridge_session_key,
+                    account_id=None,
+                    model=payload.model,
+                    cache_key_family=bridge_session_key.affinity_kind,
+                    model_class=_extract_model_class(payload.model) if payload.model else None,
+                )
             if (
                 not live_local_session_exists
                 and not forwards_to_active_owner
+                and not skip_cross_transport_durable_anchor
                 and payload.previous_response_id is None
                 and bridge_session_key.strength == "hard"
                 and durable_lookup.latest_response_id is not None
@@ -781,7 +855,9 @@ class _HTTPBridgeStreamMixin:
         request_state.started_at = request_started_at
         _set_request_budget(request_state, request_budget_seconds)
         request_state.request_deadline_at = request_deadline_at
-        if downstream_turn_state is not None:
+        if affinity.session_policy_id is not None:
+            request_state.session_id = affinity.session_policy_id
+        elif downstream_turn_state is not None:
             request_state.session_id = _normalize_session_id(downstream_turn_state)
         request_state.transport = _REQUEST_TRANSPORT_HTTP
         request_state.request_stage = _http_bridge_request_stage(
@@ -828,6 +904,9 @@ class _HTTPBridgeStreamMixin:
                     api_key=api_key,
                     session_id=request_state.session_id,
                     surface="http_bridge",
+                    strict_session_scope=(
+                        affinity.session_policy_id is not None and affinity.session_routing_class != "unestablished"
+                    ),
                 ),
                 request_deadline_at=request_deadline_at,
                 cleanup_tasks=self._proxy_cleanup_tasks,
@@ -845,6 +924,7 @@ class _HTTPBridgeStreamMixin:
             # Only the trim branch below (which verifies the stored prefix
             # fingerprint) is allowed to flip this flag to ``True``.
             request_state.fresh_upstream_request_is_retry_safe = False
+        session_route = await self._begin_codex_session_inference(session_route)
         request_state.http_bridge_get_or_create_started_at = time.monotonic()
         session_or_forward_task: asyncio.Task[_HTTPBridgeSession | _HTTPBridgeOwnerForward] | None = None
         session_or_forward: _HTTPBridgeSession | _HTTPBridgeOwnerForward | None = None
@@ -1008,6 +1088,14 @@ class _HTTPBridgeStreamMixin:
                         if isinstance(unclaimed_result, _HTTPBridgeSession):
                             await self._release_http_bridge_submit_lease(unclaimed_result)
             request_state.http_bridge_get_or_create_completed_at = time.monotonic()
+            if session_or_forward is None:
+                await self._complete_codex_session_inference(
+                    thread_activity_id=(session_route.thread_activity_id if session_route is not None else None),
+                    turn_identity_key=(session_route.identity.turn_alias_key if session_route is not None else None),
+                    activity_generation=(
+                        session_route.thread_activity_generation if session_route is not None else None
+                    ),
+                )
         assert session_or_forward is not None
         if isinstance(session_or_forward, _HTTPBridgeOwnerForward):
             forwarded_any = False
@@ -1139,6 +1227,9 @@ class _HTTPBridgeStreamMixin:
                         self._http_bridge_runtime_settings().http_responses_session_bridge_request_budget_seconds,
                     )
                     retry_submit_lease_held = False
+                    recovery_promoted_before_submit = session.recovery_probe and downstream_turn_state is not None
+                    if recovery_promoted_before_submit:
+                        await self._register_http_bridge_turn_state(session, downstream_turn_state)
                     await self._submit_http_bridge_request(
                         session,
                         request_state=retry_request_state,
@@ -1146,7 +1237,7 @@ class _HTTPBridgeStreamMixin:
                         queue_limit=queue_limit,
                         release_submit_lease=True,
                     )
-                    if downstream_turn_state is not None:
+                    if downstream_turn_state is not None and not recovery_promoted_before_submit:
                         await self._register_http_bridge_turn_state(session, downstream_turn_state)
                     event_queue = retry_request_state.event_queue
                     assert event_queue is not None
@@ -1219,6 +1310,13 @@ class _HTTPBridgeStreamMixin:
                 return
             finally:
                 await _close_http_bridge_child_stream(owner_stream)
+                await self._complete_codex_session_inference(
+                    thread_activity_id=(session_route.thread_activity_id if session_route is not None else None),
+                    turn_identity_key=(session_route.identity.turn_alias_key if session_route is not None else None),
+                    activity_generation=(
+                        session_route.thread_activity_generation if session_route is not None else None
+                    ),
+                )
         session = session_or_forward
         if (
             durable_full_resend_anchor_count is not None
@@ -1595,6 +1693,11 @@ class _HTTPBridgeStreamMixin:
                         await self._release_http_bridge_submit_lease(session)
         finally:
             await _close_http_bridge_child_stream(session_events)
+            await self._complete_codex_session_inference(
+                thread_activity_id=(session_route.thread_activity_id if session_route is not None else None),
+                turn_identity_key=(session_route.identity.turn_alias_key if session_route is not None else None),
+                activity_generation=(session_route.thread_activity_generation if session_route is not None else None),
+            )
 
     async def _reset_http_bridge_session_after_local_terminal_error(
         self: _HTTPBridgeStreamService,
@@ -1639,7 +1742,10 @@ class _HTTPBridgeStreamMixin:
             )
         if on_started is not None:
             on_started()
+        recovery_promoted_before_submit = session.recovery_probe and downstream_turn_state is not None
         try:
+            if recovery_promoted_before_submit:
+                await self._register_http_bridge_turn_state(session, downstream_turn_state)
             await self._submit_http_bridge_request(
                 session,
                 request_state=request_state,
@@ -1647,9 +1753,14 @@ class _HTTPBridgeStreamMixin:
                 queue_limit=queue_limit,
                 release_submit_lease=submit_lease_held,
             )
-            if downstream_turn_state is not None:
+            if downstream_turn_state is not None and not recovery_promoted_before_submit:
                 await self._register_http_bridge_turn_state(session, downstream_turn_state)
         except BaseException:
+            if recovery_promoted_before_submit and not session.recovery_probe:
+                self._schedule_http_bridge_session_close(
+                    session,
+                    reason="recovery-probe-submit-failed-after-promotion",
+                )
             await _await_shielded_cleanup(
                 self._detach_http_bridge_request(session, request_state=request_state),
                 label="HTTP bridge pre-submit detach",

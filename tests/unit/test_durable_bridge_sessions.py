@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import delete
@@ -185,6 +188,97 @@ async def test_durable_bridge_claim_fences_previous_same_instance_owner(
     assert stale_release is not None
     assert stale_release.owner_instance_id == "instance-a"
     assert stale_release.owner_epoch == renewed.owner_epoch
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_claim_cas_survives_release_after_owner_read(tmp_path: Path) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'claim-release-race.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    owner_read = asyncio.Event()
+    continue_claim = asyncio.Event()
+
+    class PausingClaimSession(AsyncSession):
+        _owner_read_paused = False
+
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            result = await super().execute(*args, **kwargs)
+            if not self._owner_read_paused:
+                self._owner_read_paused = True
+                # SQLite does not honor SELECT ... FOR UPDATE. End the read
+                # transaction while preserving the loaded ORM snapshot, then
+                # let the retiring owner commit before claim resumes.
+                await self.commit()
+                owner_read.set()
+                await continue_claim.wait()
+            return result
+
+    session_maker = async_sessionmaker(engine, expire_on_commit=False)
+    pausing_session_maker = async_sessionmaker(
+        engine,
+        class_=PausingClaimSession,
+        expire_on_commit=False,
+    )
+    coordinator = DurableBridgeSessionCoordinator(session_maker)
+    pausing_coordinator = DurableBridgeSessionCoordinator(pausing_session_maker)
+    replacement_task: asyncio.Task[DurableBridgeLookup] | None = None
+    try:
+        claimed = await coordinator.claim_live_session(
+            session_key_kind="prompt_cache",
+            session_key_value="claim-release-race",
+            api_key_id=None,
+            instance_id="instance-a",
+            lease_ttl_seconds=60.0,
+            account_id="acc-1",
+            model="gpt-5.4",
+            service_tier=None,
+            latest_turn_state=None,
+            latest_response_id=None,
+            allow_takeover=True,
+        )
+
+        replacement_task = asyncio.create_task(
+            pausing_coordinator.claim_live_session(
+                session_key_kind="prompt_cache",
+                session_key_value="claim-release-race",
+                api_key_id=None,
+                instance_id="instance-a",
+                lease_ttl_seconds=60.0,
+                account_id="acc-1",
+                model="gpt-5.4",
+                service_tier=None,
+                latest_turn_state=None,
+                latest_response_id=None,
+                allow_takeover=True,
+            )
+        )
+        await asyncio.wait_for(owner_read.wait(), timeout=1.0)
+
+        released = await coordinator.release_live_session(
+            session_id=claimed.session_id,
+            instance_id="instance-a",
+            owner_epoch=claimed.owner_epoch,
+            draining=False,
+        )
+        assert released is not None
+        assert released.owner_instance_id is None
+        assert released.owner_epoch == claimed.owner_epoch
+
+        continue_claim.set()
+        replacement = await asyncio.wait_for(replacement_task, timeout=1.0)
+
+        assert replacement.session_id == claimed.session_id
+        assert replacement.owner_instance_id == "instance-a"
+        assert replacement.owner_epoch == claimed.owner_epoch + 1
+        assert replacement.state == HttpBridgeSessionState.ACTIVE
+    finally:
+        continue_claim.set()
+        if replacement_task is not None and not replacement_task.done():
+            replacement_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await replacement_task
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

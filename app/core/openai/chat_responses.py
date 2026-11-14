@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.core.openai.models import OpenAIError, OpenAIErrorEnvelope, ResponseUsage
 from app.core.types import JsonValue
-from app.core.utils.json_guards import is_json_mapping
+from app.core.utils.json_guards import coerce_json_number, is_json_mapping
 from app.core.utils.sse import format_sse_data, parse_sse_data_json
 
 
@@ -572,21 +572,10 @@ def _normalize_error_payload(payload: Mapping[str, JsonValue]) -> dict[str, Json
             normalized[key] = value
     for key in ("resets_at", "resets_in_seconds"):
         value = payload.get(key)
-        number = _coerce_number(value)
+        number = coerce_json_number(value)
         if number is not None:
             normalized[key] = number
     return normalized
-
-
-def _coerce_number(value: JsonValue) -> int | float | None:
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str):
-        try:
-            return float(value.strip())
-        except ValueError:
-            return None
-    return None
 
 
 def _tool_call_delta_from_payload(payload: Mapping[str, JsonValue], indexer: ToolCallIndex) -> ToolCallDelta | None:

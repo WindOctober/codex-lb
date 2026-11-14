@@ -260,6 +260,8 @@ def _account_selection_wait_sleep_seconds(selection: AccountSelection, remaining
 
 def _routing_strategy(settings: DashboardSettings) -> RoutingStrategy:
     value = settings.routing_strategy or DEFAULT_ROUTING_STRATEGY
+    if value == "least_loaded":
+        return "least_loaded"
     if value == "primary_drain":
         return "primary_drain"
     if value == "high_waterline":
@@ -289,10 +291,16 @@ def _headers_with_authorization(headers: Mapping[str, str], authorization: str |
 @dataclass(frozen=True, slots=True)
 class _AffinityPolicy:
     key: str | None = None
+    transport_key: str | None = None
     kind: StickySessionKind | None = None
     reallocate_sticky: bool = False
     max_age_seconds: int | None = None
     required_upstream_wire_api: str | None = None
+    tenant_id: str | None = None
+    session_policy_id: str | None = None
+    turn_risk_verdict: str | None = None
+    session_routing_class: str | None = None
+    legacy_sticky_key: str | None = None
 
 
 def _merge_affinity_required_wire_api(
@@ -300,14 +308,34 @@ def _merge_affinity_required_wire_api(
     incoming: _AffinityPolicy,
 ) -> _AffinityPolicy:
     required_wire_api = incoming.required_upstream_wire_api or current.required_upstream_wire_api
-    if required_wire_api == current.required_upstream_wire_api:
+    tenant_id = current.tenant_id or incoming.tenant_id
+    session_policy_id = current.session_policy_id or incoming.session_policy_id
+    turn_risk_verdict = incoming.turn_risk_verdict or current.turn_risk_verdict
+    session_routing_class = incoming.session_routing_class or current.session_routing_class
+    legacy_sticky_key = current.legacy_sticky_key or incoming.legacy_sticky_key
+    transport_key = current.transport_key or incoming.transport_key
+    if (
+        required_wire_api == current.required_upstream_wire_api
+        and tenant_id == current.tenant_id
+        and session_policy_id == current.session_policy_id
+        and turn_risk_verdict == current.turn_risk_verdict
+        and session_routing_class == current.session_routing_class
+        and legacy_sticky_key == current.legacy_sticky_key
+        and transport_key == current.transport_key
+    ):
         return current
     return _AffinityPolicy(
         key=current.key,
+        transport_key=transport_key,
         kind=current.kind,
         reallocate_sticky=current.reallocate_sticky,
         max_age_seconds=current.max_age_seconds,
         required_upstream_wire_api=required_wire_api,
+        tenant_id=tenant_id,
+        session_policy_id=session_policy_id,
+        turn_risk_verdict=turn_risk_verdict,
+        session_routing_class=session_routing_class,
+        legacy_sticky_key=legacy_sticky_key,
     )
 
 
@@ -338,6 +366,32 @@ class _TerminalStreamError(Exception):
         super().__init__(code)
         self.code = code
         self.error = error
+
+
+class _DirectStreamSuperseded(Exception):
+    """The current direct Responses attempt lost same-turn ownership."""
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectStreamSupersessionKey:
+    session_policy_id: str
+    thread_identity_key: str
+    turn_identity_key: str
+
+
+@dataclass(slots=True, eq=False)
+class _DirectStreamLease:
+    key: _DirectStreamSupersessionKey
+    request_id: str
+    superseded: asyncio.Event = field(default_factory=asyncio.Event)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+    predecessor_released: asyncio.Event | None = None
+    superseded_by_request_id: str | None = None
+
+    def supersede(self, *, request_id: str) -> None:
+        if self.superseded_by_request_id is None:
+            self.superseded_by_request_id = request_id
+        self.superseded.set()
 
 
 @dataclass
@@ -452,6 +506,10 @@ class _WebSocketRequestState:
     skip_request_log: bool = False
     previous_response_id: str | None = None
     session_id: str | None = None
+    codex_thread_activity_id: str | None = None
+    codex_turn_identity_key: str | None = None
+    codex_activity_generation: int | None = None
+    codex_activity_terminal_scheduled: bool = False
     proxy_injected_previous_response_id: bool = False
     fresh_upstream_request_text: str | None = None
     # Set only when this body is a safe pre-injection form that can be replayed
@@ -492,9 +550,7 @@ class _WebSocketRequestState:
     http_bridge_upstream_first_event_at: float | None = None
     http_bridge_upstream_first_event_type: str | None = None
     usage_charges: list[ApiKeyUsageCharge] = field(default_factory=list)
-    discarded_accounting_resolution_future: asyncio.Future[
-        _DiscardedAccountingResolution
-    ] | None = None
+    discarded_accounting_resolution_future: asyncio.Future[_DiscardedAccountingResolution] | None = None
     http_bridge_upstream_first_text_at: float | None = None
     http_bridge_downstream_first_event_at: float | None = None
     http_bridge_downstream_first_text_at: float | None = None
@@ -517,12 +573,9 @@ def _anonymous_terminal_candidate_count(
 ) -> int:
     """Count distinct requests that could own an identity-free terminal."""
     request_identities = {id(request_state) for request_state in pending_requests}
+    request_identities.update(id(accounting.request_state) for accounting in discarded_request_accounting.values())
     request_identities.update(
-        id(accounting.request_state) for accounting in discarded_request_accounting.values()
-    )
-    request_identities.update(
-        id(accounting.request_state)
-        for accounting in anonymous_discarded_request_accounting.values()
+        id(accounting.request_state) for accounting in anonymous_discarded_request_accounting.values()
     )
     orphaned_response_ids = discarded_response_ids.difference(discarded_request_accounting)
     return len(request_identities) + len(orphaned_response_ids)
@@ -575,9 +628,7 @@ class _HTTPBridgeSession:
     previous_response_ids: set[str] = field(default_factory=set)
     discarded_response_ids: set[str] = field(default_factory=set)
     discarded_request_accounting: dict[str, _DiscardedRequestAccounting] = field(default_factory=dict)
-    anonymous_discarded_request_accounting: dict[str, _DiscardedRequestAccounting] = field(
-        default_factory=dict
-    )
+    anonymous_discarded_request_accounting: dict[str, _DiscardedRequestAccounting] = field(default_factory=dict)
     discarded_accounting_reconciliation_owned: bool = False
     pending_changed: asyncio.Event = field(default_factory=asyncio.Event)
     last_completed_input_count: int = 0
@@ -599,12 +650,15 @@ class _HTTPBridgeSession:
     account_model_session_lease: AccountModelConcurrencyLease | None = None
     submit_lease_count: int = 0
     client_kind: Literal["batch", "interactive", "unknown"] = "unknown"
+    recovery_probe: bool = False
+    recovery_probe_origin: bool = False
     closed: bool = False
     lifecycle_lock: anyio.Lock = field(default_factory=anyio.Lock)
 
 
 @dataclass(slots=True)
 class _WebSocketUpstreamControl:
+    last_received_at: float | None = None
     reconnect_requested: bool = False
     retire_ambiguous_transport: bool = False
     suppress_downstream_event: bool = False
@@ -612,9 +666,7 @@ class _WebSocketUpstreamControl:
     downstream_texts: list[str] | None = None
     discarded_response_ids: set[str] = field(default_factory=set)
     discarded_request_accounting: dict[str, _DiscardedRequestAccounting] = field(default_factory=dict)
-    anonymous_discarded_request_accounting: dict[str, _DiscardedRequestAccounting] = field(
-        default_factory=dict
-    )
+    anonymous_discarded_request_accounting: dict[str, _DiscardedRequestAccounting] = field(default_factory=dict)
     detached_receive_pending: bool = False
     discarded_accounting_sealed: bool = False
     upstream_close_owned: bool = False

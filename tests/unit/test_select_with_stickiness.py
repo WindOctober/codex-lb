@@ -8,21 +8,44 @@ Covers:
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.core.balancer import AccountState, RoutingStrategy
-from app.db.models import Account, AccountStatus, StickySessionKind
-from app.modules.proxy.load_balancer import LoadBalancer
+from app.db.models import LEGACY_STICKY_TENANT_ID, Account, AccountStatus, StickySessionKind
+from app.modules.proxy.load_balancer import (
+    CODEX_SESSION_ACCOUNT_CLASS_CONFLICT,
+    KYC_ROUTE_UNAVAILABLE,
+    KycRequirement,
+    LoadBalancer,
+    SelectionInputs,
+)
+from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
 
 pytestmark = pytest.mark.unit
 
 
-def _active(account_id: str, used_percent: float = 10.0) -> AccountState:
-    return AccountState(account_id, AccountStatus.ACTIVE, used_percent=used_percent)
+def _active(
+    account_id: str,
+    used_percent: float = 10.0,
+    *,
+    kyc_enabled: bool = False,
+    starred: bool = False,
+    active_load_ratio: float = 0.0,
+) -> AccountState:
+    return AccountState(
+        account_id,
+        AccountStatus.ACTIVE,
+        used_percent=used_percent,
+        kyc_enabled=kyc_enabled,
+        primary_drain_priority_enabled=starred,
+        active_load_ratio=active_load_ratio,
+    )
 
 
 def _rate_limited(
@@ -56,10 +79,16 @@ async def _invoke_stickiness(
     sticky_repo: AsyncMock,
     *,
     sticky_kind: StickySessionKind = StickySessionKind.PROMPT_CACHE,
+    sticky_tenant_id: str = LEGACY_STICKY_TENANT_ID,
     reallocate_sticky: bool = False,
     sticky_max_age_seconds: int | None = 600,
     budget_threshold_pct: float = 95.0,
     routing_strategy: RoutingStrategy = "usage_weighted",
+    accounts_repo: AsyncMock | None = None,
+    allow_sticky_mutation: bool = True,
+    enforce_sticky_kyc_class: bool = False,
+    kyc_requirement: KycRequirement = "any",
+    rebind_to_starred_priority: bool = False,
 ):
     """Wrapper that calls production LoadBalancer._select_with_stickiness.
 
@@ -79,12 +108,321 @@ async def _invoke_stickiness(
         account_map=account_map,
         sticky_key=sticky_key,
         sticky_kind=sticky_kind,
+        sticky_tenant_id=sticky_tenant_id,
         reallocate_sticky=reallocate_sticky,
         sticky_max_age_seconds=sticky_max_age_seconds,
         budget_threshold_pct=budget_threshold_pct,
         prefer_earlier_reset_accounts=False,
         routing_strategy=routing_strategy,
+        accounts_repo=accounts_repo,
         sticky_repo=sticky_repo,
+        allow_sticky_mutation=allow_sticky_mutation,
+        enforce_sticky_kyc_class=enforce_sticky_kyc_class,
+        kyc_requirement=kyc_requirement,
+        rebind_to_starred_priority=rebind_to_starred_priority,
+    )
+
+
+@pytest.mark.asyncio
+async def test_operator_override_rebinds_existing_ordinary_affinity_to_starred_account() -> None:
+    repo = _make_sticky_repo(existing_account_id="ordinary-non-kyc")
+
+    result = await _invoke_stickiness(
+        [
+            _active("ordinary-non-kyc"),
+            _active("starred-kyc", kyc_enabled=True, starred=True),
+        ],
+        "canonical-session-key",
+        repo,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:policy",
+        sticky_max_age_seconds=None,
+        rebind_to_starred_priority=True,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "starred-kyc"
+    repo.delete.assert_awaited_once_with(
+        "canonical-session-key",
+        kind=StickySessionKind.CODEX_SESSION,
+        tenant_id="tenant:policy",
+    )
+
+
+@pytest.mark.asyncio
+async def test_least_loaded_preserves_eligible_sticky_affinity() -> None:
+    repo = _make_sticky_repo(existing_account_id="busy-pinned")
+
+    result = await _invoke_stickiness(
+        [
+            _active("busy-pinned", active_load_ratio=0.75),
+            _active("idle", active_load_ratio=0.0),
+        ],
+        "canonical-session-key",
+        repo,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:policy",
+        sticky_max_age_seconds=None,
+        routing_strategy="least_loaded",
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "busy-pinned"
+    repo.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_policy_fenced_sticky_selection_is_read_only_until_outer_commit() -> None:
+    repo = _make_sticky_repo(existing_account_id="removed-account")
+
+    result = await _invoke_stickiness(
+        [_active("replacement")],
+        "canonical-session-key",
+        repo,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:policy",
+        sticky_max_age_seconds=None,
+        allow_sticky_mutation=False,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "replacement"
+    repo.get_account_id.assert_awaited_once_with(
+        "canonical-session-key",
+        kind=StickySessionKind.CODEX_SESSION,
+        tenant_id="tenant:policy",
+        max_age_seconds=None,
+        delete_expired=False,
+    )
+    repo.delete.assert_not_awaited()
+    repo.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kyc_requirement", "sticky_kyc", "eligible_kyc"),
+    [("required", False, True), ("forbidden", True, False)],
+)
+async def test_established_class_conflicting_sticky_fails_closed_without_mutation(
+    kyc_requirement: KycRequirement,
+    sticky_kyc: bool,
+    eligible_kyc: bool,
+) -> None:
+    repo = _make_sticky_repo(existing_account_id="conflicting-account")
+    accounts_repo = AsyncMock()
+    accounts_repo.get_by_id.return_value = Account(
+        id="conflicting-account",
+        email="conflicting@example.com",
+        plan_type="pro",
+        kyc_enabled=sticky_kyc,
+    )
+
+    result = await _invoke_stickiness(
+        [_active("eligible-account", kyc_enabled=eligible_kyc)],
+        "canonical-session-key",
+        repo,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:policy",
+        sticky_max_age_seconds=None,
+        accounts_repo=accounts_repo,
+        allow_sticky_mutation=False,
+        enforce_sticky_kyc_class=True,
+        kyc_requirement=kyc_requirement,
+    )
+
+    assert result.account is None
+    assert result.error_code == CODEX_SESSION_ACCOUNT_CLASS_CONFLICT
+    accounts_repo.get_by_id.assert_awaited_once_with("conflicting-account")
+    repo.delete.assert_not_awaited()
+    repo.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_warning_promoted_session_discards_conflicting_sticky_before_kyc_selection() -> None:
+    repo = _make_sticky_repo(existing_account_id="former-non-kyc")
+    accounts_repo = AsyncMock()
+    accounts_repo.get_by_id.return_value = Account(
+        id="former-non-kyc",
+        email="former@example.com",
+        plan_type="pro",
+        kyc_enabled=False,
+    )
+
+    result = await _invoke_stickiness(
+        [_active("eligible-kyc", kyc_enabled=True)],
+        "canonical-session-key",
+        repo,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:policy",
+        reallocate_sticky=True,
+        sticky_max_age_seconds=None,
+        accounts_repo=accounts_repo,
+        allow_sticky_mutation=True,
+        enforce_sticky_kyc_class=True,
+        kyc_requirement="required",
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "eligible-kyc"
+    repo.delete.assert_awaited_once_with(
+        "canonical-session-key",
+        kind=StickySessionKind.CODEX_SESSION,
+        tenant_id="tenant:policy",
+    )
+
+
+@pytest.mark.asyncio
+async def test_conflicting_sticky_precedes_empty_required_kyc_pool_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_sticky_repo(existing_account_id="conflicting-account")
+    accounts_repo = AsyncMock()
+    accounts_repo.get_by_id.return_value = Account(
+        id="conflicting-account",
+        email="conflicting@example.com",
+        plan_type="pro",
+        kyc_enabled=False,
+    )
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncIterator[ProxyRepositories]:
+        yield cast(
+            ProxyRepositories,
+            SimpleNamespace(accounts=accounts_repo, sticky_sessions=repo),
+        )
+
+    balancer = LoadBalancer(cast(ProxyRepoFactory, repo_factory))
+    monkeypatch.setattr(
+        balancer,
+        "_load_selection_inputs",
+        AsyncMock(
+            return_value=SelectionInputs(
+                accounts=[],
+                latest_primary={},
+                latest_secondary={},
+                error_message="No eligible KYC-enabled accounts are available",
+                error_code=KYC_ROUTE_UNAVAILABLE,
+            )
+        ),
+    )
+
+    selection = await balancer.select_account(
+        sticky_key="canonical-session-key",
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:policy",
+        sticky_max_age_seconds=None,
+        kyc_requirement="required",
+        allow_sticky_mutation=False,
+        enforce_sticky_kyc_class=True,
+    )
+
+    assert selection.account is None
+    assert selection.error_code == CODEX_SESSION_ACCOUNT_CLASS_CONFLICT
+    repo.delete.assert_not_awaited()
+    repo.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_sticky_key_and_kind_are_isolated_by_tenant() -> None:
+    bindings = {
+        ("tenant:a", "shared-key", StickySessionKind.CODEX_SESSION): "a",
+        ("tenant:b", "shared-key", StickySessionKind.CODEX_SESSION): "b",
+    }
+    repo = _make_sticky_repo()
+
+    async def get_account_id(
+        key: str,
+        *,
+        kind: StickySessionKind,
+        tenant_id: str,
+        max_age_seconds: int | None = None,
+    ) -> str | None:
+        del max_age_seconds
+        return bindings.get((tenant_id, key, kind))
+
+    async def upsert(
+        key: str,
+        account_id: str,
+        *,
+        kind: StickySessionKind,
+        tenant_id: str,
+    ) -> None:
+        bindings[(tenant_id, key, kind)] = account_id
+
+    repo.get_account_id.side_effect = get_account_id
+    repo.upsert.side_effect = upsert
+    states = [_active("a", used_percent=90.0), _active("b", used_percent=10.0)]
+
+    tenant_a = await _invoke_stickiness(
+        states,
+        "shared-key",
+        repo,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:a",
+        sticky_max_age_seconds=None,
+    )
+    tenant_b = await _invoke_stickiness(
+        states,
+        "shared-key",
+        repo,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_tenant_id="tenant:b",
+        sticky_max_age_seconds=None,
+    )
+
+    assert tenant_a.account is not None
+    assert tenant_a.account.account_id == "a"
+    assert tenant_b.account is not None
+    assert tenant_b.account.account_id == "b"
+    assert bindings[("tenant:a", "shared-key", StickySessionKind.CODEX_SESSION)] == "a"
+    assert bindings[("tenant:b", "shared-key", StickySessionKind.CODEX_SESSION)] == "b"
+
+
+@pytest.mark.asyncio
+async def test_sticky_helpers_forward_custom_tenant_and_default_legacy_namespace() -> None:
+    custom_repo = _make_sticky_repo(existing_account_id="removed")
+
+    result = await _invoke_stickiness(
+        [_active("replacement")],
+        "shared-key",
+        custom_repo,
+        sticky_tenant_id="tenant:custom",
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "replacement"
+    custom_repo.get_account_id.assert_awaited_once_with(
+        "shared-key",
+        kind=StickySessionKind.PROMPT_CACHE,
+        tenant_id="tenant:custom",
+        max_age_seconds=600,
+    )
+    custom_repo.delete.assert_awaited_once_with(
+        "shared-key",
+        kind=StickySessionKind.PROMPT_CACHE,
+        tenant_id="tenant:custom",
+    )
+    custom_repo.upsert.assert_awaited_once_with(
+        "shared-key",
+        "replacement",
+        kind=StickySessionKind.PROMPT_CACHE,
+        tenant_id="tenant:custom",
+    )
+
+    legacy_repo = _make_sticky_repo(existing_account_id=None)
+    await _invoke_stickiness([_active("legacy")], "legacy-key", legacy_repo)
+
+    legacy_repo.get_account_id.assert_awaited_once_with(
+        "legacy-key",
+        kind=StickySessionKind.PROMPT_CACHE,
+        tenant_id=LEGACY_STICKY_TENANT_ID,
+        max_age_seconds=600,
+    )
+    legacy_repo.upsert.assert_awaited_once_with(
+        "legacy-key",
+        "legacy",
+        kind=StickySessionKind.PROMPT_CACHE,
+        tenant_id=LEGACY_STICKY_TENANT_ID,
     )
 
 
@@ -156,7 +494,9 @@ async def test_fallback_overwrites_sticky_when_reallocate_sticky_true():
     assert result.account is not None
     assert result.account.account_id == "b"
     repo.delete.assert_called_once()
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.STICKY_THREAD)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.STICKY_THREAD, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -174,7 +514,9 @@ async def test_sticky_upsert_failure_does_not_block_selected_account():
 
     assert result.account is not None
     assert result.account.account_id == "a"
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -229,8 +571,10 @@ async def test_sticky_deleted_when_pinned_account_removed_from_pool():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -249,8 +593,10 @@ async def test_primary_drain_rebinds_non_priority_sticky_to_available_priority()
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -271,7 +617,9 @@ async def test_primary_drain_sticky_falls_back_when_priority_rate_limited():
     assert result.account is not None
     assert result.account.account_id == "a"
     repo.delete.assert_not_called()
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +644,9 @@ async def test_all_accounts_exhausted_keeps_pinned_no_thrashing():
     assert result.account is not None
     assert result.account.account_id == "a"
     repo.delete.assert_not_called()
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -315,8 +665,10 @@ async def test_pool_exhausted_but_better_candidate_exists_reallocates():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -337,8 +689,12 @@ async def test_high_waterline_pool_health_check_prefers_budget_safe_candidate():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key-round-robin", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key-round-robin", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with(
+        "key-round-robin", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
+    repo.upsert.assert_called_once_with(
+        "key-round-robin", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -379,8 +735,12 @@ async def test_capacity_weighted_pool_health_check_prefers_budget_safe_candidate
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key-capacity-weighted", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key-capacity-weighted", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with(
+        "key-capacity-weighted", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
+    repo.upsert.assert_called_once_with(
+        "key-capacity-weighted", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -398,7 +758,9 @@ async def test_pool_exhausted_single_account_keeps_pinned():
     assert result.account is not None
     assert result.account.account_id == "a"
     repo.delete.assert_not_called()
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -418,7 +780,64 @@ async def test_pool_exhausted_with_custom_threshold():
     assert result.account is not None
     assert result.account.account_id == "a"
     repo.delete.assert_not_called()
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
+
+
+@pytest.mark.asyncio
+async def test_weekly_usage_does_not_trigger_sticky_budget_reallocation() -> None:
+    acc_a = AccountState("a", AccountStatus.ACTIVE, used_percent=None, secondary_used_percent=96.0)
+    acc_b = AccountState("b", AccountStatus.ACTIVE, used_percent=None, secondary_used_percent=50.0)
+    repo = _make_sticky_repo(existing_account_id="a")
+
+    result = await _invoke_stickiness(
+        [acc_a, acc_b],
+        "weekly-affinity",
+        repo,
+        reallocate_sticky=False,
+        budget_threshold_pct=95.0,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "a"
+    repo.delete.assert_not_called()
+    repo.upsert.assert_called_once_with(
+        "weekly-affinity", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
+
+
+@pytest.mark.asyncio
+async def test_weekly_usage_does_not_trigger_fresh_budget_safe_prefilter() -> None:
+    acc_a = AccountState(
+        "a",
+        AccountStatus.ACTIVE,
+        used_percent=None,
+        secondary_used_percent=96.0,
+        active_load_ratio=0.0,
+    )
+    acc_b = AccountState(
+        "b",
+        AccountStatus.ACTIVE,
+        used_percent=None,
+        secondary_used_percent=50.0,
+        active_load_ratio=1.0,
+    )
+    repo = _make_sticky_repo(existing_account_id=None)
+
+    result = await _invoke_stickiness(
+        [acc_a, acc_b],
+        "weekly-fresh",
+        repo,
+        routing_strategy="least_loaded",
+        budget_threshold_pct=95.0,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "a"
+    repo.upsert.assert_called_once_with(
+        "weekly-fresh", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -436,8 +855,10 @@ async def test_pool_exhausted_candidate_with_none_usage_triggers_reallocation():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -456,7 +877,9 @@ async def test_first_request_creates_sticky_mapping():
 
     assert result.account is not None
     assert result.account.account_id == "a"
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -482,7 +905,9 @@ async def test_grace_period_returns_pinned_when_reset_imminent():
 
     assert result.account is not None
     assert result.account.account_id == "a"
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -502,7 +927,9 @@ async def test_grace_period_keeps_rate_limited_pinned_account_even_when_usage_is
     assert result.account is not None
     assert result.account.account_id == "a"
     repo.delete.assert_not_called()
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -619,7 +1046,9 @@ async def test_paused_pinned_account_persists_fallback():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -638,7 +1067,9 @@ async def test_deactivated_pinned_account_persists_fallback():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -691,7 +1122,9 @@ async def test_codex_session_persists_fallback_during_outage():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.upsert.assert_called_once_with("session_123", "b", kind=StickySessionKind.CODEX_SESSION)
+    repo.upsert.assert_called_once_with(
+        "session_123", "b", kind=StickySessionKind.CODEX_SESSION, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -713,7 +1146,9 @@ async def test_rate_limit_far_away_does_not_reallocate_codex_session_affinity():
     assert result.account is not None
     assert result.account.account_id == "b"
     repo.delete.assert_not_called()
-    repo.upsert.assert_called_once_with("session_123", "b", kind=StickySessionKind.CODEX_SESSION)
+    repo.upsert.assert_called_once_with(
+        "session_123", "b", kind=StickySessionKind.CODEX_SESSION, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -753,8 +1188,10 @@ async def test_budget_exhaustion_triggers_reallocation():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -773,8 +1210,10 @@ async def test_budget_threshold_80_triggers_at_85_percent():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -794,7 +1233,9 @@ async def test_budget_threshold_95_no_reallocation_at_85_percent():
     assert result.account is not None
     assert result.account.account_id == "a"
     repo.delete.assert_not_called()
-    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
+    repo.upsert.assert_called_once_with(
+        "key1", "a", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -815,8 +1256,12 @@ async def test_budget_threshold_reallocates_codex_session_affinity():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("codex-session-123", kind=StickySessionKind.CODEX_SESSION)
-    repo.upsert.assert_called_once_with("codex-session-123", "b", kind=StickySessionKind.CODEX_SESSION)
+    repo.delete.assert_called_once_with(
+        "codex-session-123", kind=StickySessionKind.CODEX_SESSION, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
+    repo.upsert.assert_called_once_with(
+        "codex-session-123", "b", kind=StickySessionKind.CODEX_SESSION, tenant_id=LEGACY_STICKY_TENANT_ID
+    )
 
 
 @pytest.mark.asyncio
@@ -837,5 +1282,7 @@ async def test_rate_limit_far_away_triggers_reallocation():
 
     assert result.account is not None
     assert result.account.account_id == "b"
-    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE)
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    repo.delete.assert_called_once_with("key1", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID)
+    repo.upsert.assert_called_once_with(
+        "key1", "b", kind=StickySessionKind.PROMPT_CACHE, tenant_id=LEGACY_STICKY_TENANT_ID
+    )

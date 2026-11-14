@@ -88,7 +88,7 @@ The system SHALL validate API keys on protected proxy routes (`/v1/*`, `/backend
 
 The dependency SHALL return a typed `ApiKeyData` value directly to the route handler. Route handlers MUST NOT access API key data via `request.state`.
 
-`/api/codex/usage` SHALL NOT be covered by the API key auth guard scope.
+`/api/codex/usage` SHALL NOT be covered by the router-level API key auth guard scope, but the route SHALL accept valid LB API keys through a dedicated compatibility dependency.
 
 The dependency SHALL raise a domain exception on validation failure. The exception handler SHALL format the response using the OpenAI error envelope.
 
@@ -127,6 +127,17 @@ The dependency SHALL raise a domain exception on validation failure. The excepti
 - **AND** the request socket peer IP is outside configured `proxy_unauthenticated_client_cidrs`
 - **THEN** the dependency rejects the request with 401
 - **AND** forwarded headers do not satisfy the explicit allowlist
+
+#### Scenario: Codex usage accepts API key compatibility auth
+- **WHEN** a request is made to `/api/codex/usage` with `Authorization: Bearer sk-clb-...`
+- **AND** no `chatgpt-account-id` header is present
+- **THEN** the route authenticates the request as an API-key caller
+- **AND** returns a `RateLimitStatusPayload` compatibility response instead of `Missing chatgpt-account-id header`
+
+#### Scenario: Codex usage preserves ChatGPT identity validation
+- **WHEN** a request is made to `/api/codex/usage` with a ChatGPT bearer token and `chatgpt-account-id`
+- **THEN** the route keeps using the ChatGPT identity validation path
+- **AND** existing usage validation and error semantics remain unchanged
 
 ### Requirement: Model restriction enforcement
 
@@ -234,6 +245,12 @@ When computing API key `cost_usd` usage, the system MUST price requests using th
 #### Scenario: Standard-tier request keeps standard pricing
 - **WHEN** an authenticated request for the same model is finalized without `service_tier`
 - **THEN** the system computes `cost_usd` using the standard-tier rate
+
+#### Scenario: Requested and actual tiers differ
+- **WHEN** a priced request is sent with `requested_service_tier: "priority"`
+- **AND** the upstream reports `actual_service_tier: "default"`
+- **THEN** the persisted billable `service_tier` is `default`
+- **AND** API key cost accounting uses the `default` tier rate for that request
 
 ### Requirement: gpt-5.4 pricing is recognized
 The system MUST recognize `gpt-5.4` pricing when computing request costs. For standard-tier requests with more than 272K input tokens, the system MUST apply the published higher long-context rates.
@@ -458,3 +475,79 @@ The system MUST recognize `gpt-5.4-mini` pricing when computing request costs. S
 - **WHEN** a request for `gpt-5.4-mini-2026-03-17` completes
 - **THEN** the system resolves the snapshot alias to `gpt-5.4-mini`
 - **AND** the system applies the same standard rates
+
+### Requirement: API keys configure Codex session risk-routing mode
+
+The system MUST expose a `codexRiskRoutingMode` field on API-key create, update, and read contracts. Its only valid values MUST be `classify_once` and `reactive_non_kyc`, and omission MUST default to `classify_once`. Changing the field MUST invalidate cached authentication data so subsequent new canonical sessions observe the new configuration.
+
+#### Scenario: API key keeps classifier behavior by default
+
+- **WHEN** an administrator creates an API key without `codexRiskRoutingMode`
+- **THEN** the stored and returned mode is `classify_once`
+- **AND** new sessions under the key use the classifier-based policy
+
+#### Scenario: Administrator enables reactive routing
+
+- **WHEN** an administrator updates an API key with `codexRiskRoutingMode: reactive_non_kyc`
+- **THEN** the API returns the new mode and invalidates stale key-auth cache state
+- **AND** newly observed canonical sessions under that key use reactive routing
+
+#### Scenario: Invalid routing mode is rejected
+
+- **WHEN** an API-key create or update request supplies any other routing-mode value
+- **THEN** the dashboard API rejects the request as invalid
+- **AND** it does not modify the stored API key
+
+### Requirement: API keys can read their own `/v1/usage`
+
+The system SHALL expose `GET /v1/usage` for self-service usage lookup by API-key clients. The route MUST require a valid `Authorization: Bearer sk-clb-...` header even when `api_key_auth_enabled` is false globally. The response MUST include only data for the authenticated key and MUST return:
+
+- `request_count`
+- `total_tokens`
+- `cached_input_tokens`
+- `total_cost_usd`
+- `limits[]` containing `limit_type`, `limit_window`, `max_value`, `current_value`, `remaining_value`, `model_filter`, and `reset_at`
+
+Validation failures MUST use the existing OpenAI error envelope used by `/v1/*` routes.
+
+#### Scenario: Missing API key is rejected
+
+- **WHEN** a client calls `GET /v1/usage` without a Bearer token
+- **THEN** the system returns 401 in the OpenAI error format
+
+#### Scenario: Invalid API key is rejected
+
+- **WHEN** a client calls `GET /v1/usage` with an unknown, expired, or inactive Bearer key
+- **THEN** the system returns 401 in the OpenAI error format
+
+#### Scenario: Key with no usage returns zero totals
+
+- **WHEN** a valid API key with no request-log usage calls `GET /v1/usage`
+- **THEN** the system returns `request_count: 0`, `total_tokens: 0`, `cached_input_tokens: 0`, `total_cost_usd: 0.0`
+
+#### Scenario: Usage is scoped to the authenticated key
+
+- **WHEN** multiple API keys have request-log history and one of them calls `GET /v1/usage`
+- **THEN** the response includes only the usage totals and limits for that authenticated key
+
+#### Scenario: Self-usage works while global proxy auth is disabled
+
+- **WHEN** `api_key_auth_enabled` is false and a client calls `GET /v1/usage` with a valid Bearer key
+- **THEN** the system still authenticates that key and returns the self-usage payload
+
+### Requirement: API keys can enforce a service tier
+
+The dashboard API key CRUD surface MUST allow callers to persist an optional enforced service tier. The service MUST normalize `fast` to the canonical upstream value `priority` before persistence and before returning the API key payload.
+
+#### Scenario: Create API key with fast service tier alias
+
+- **WHEN** a dashboard client creates an API key with `enforcedServiceTier: "fast"`
+- **THEN** the request is accepted
+- **AND** the persisted API key stores the canonical value `priority`
+- **AND** the response returns `enforcedServiceTier: "priority"`
+
+#### Scenario: Update API key with canonical service tier
+
+- **WHEN** a dashboard client updates an API key with `enforcedServiceTier: "flex"`
+- **THEN** the persisted API key stores `flex`
+- **AND** subsequent reads return `flex`

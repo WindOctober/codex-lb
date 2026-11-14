@@ -123,14 +123,12 @@ def _definition_maps_for_path(
 ) -> tuple[
     dict[str, AdditionalQuotaDefinition],
     dict[str, str],
-    dict[str, AdditionalQuotaDefinition],
     dict[str, str],
     dict[str, str],
 ]:
     definitions = _definitions_for_path(path_str)
     by_quota_key: dict[str, AdditionalQuotaDefinition] = {}
     model_to_quota_key: dict[str, str] = {}
-    model_to_definition: dict[str, AdditionalQuotaDefinition] = {}
     alias_to_quota_key: dict[str, str] = {}
     quota_key_alias_to_quota_key: dict[str, str] = {}
 
@@ -158,7 +156,6 @@ def _definition_maps_for_path(
                     f"{model_id!r} -> {previous_model!r}/{definition.quota_key!r}"
                 )
             model_to_quota_key[model_id] = definition.quota_key
-            model_to_definition[model_id] = definition
 
         for alias in (*definition.limit_name_aliases, *definition.metered_feature_aliases):
             previous_alias = alias_to_quota_key.get(alias)
@@ -178,7 +175,7 @@ def _definition_maps_for_path(
                 )
             quota_key_alias_to_quota_key[quota_key_alias] = definition.quota_key
 
-    return by_quota_key, model_to_quota_key, model_to_definition, alias_to_quota_key, quota_key_alias_to_quota_key
+    return by_quota_key, model_to_quota_key, alias_to_quota_key, quota_key_alias_to_quota_key
 
 
 def clear_additional_quota_registry_cache() -> None:
@@ -204,7 +201,7 @@ def canonicalize_additional_quota_key(
     limit_name: str | None = None,
     metered_feature: str | None = None,
 ) -> str | None:
-    _, model_to_quota_key, _, alias_to_quota_key, quota_key_alias_to_quota_key = _definition_maps_for_path(
+    _, model_to_quota_key, alias_to_quota_key, quota_key_alias_to_quota_key = _definition_maps_for_path(
         str(_registry_path())
     )
 
@@ -231,46 +228,12 @@ def canonicalize_additional_quota_key(
     return _normalize_identifier(limit_name) or _normalize_identifier(metered_feature) or normalized_quota_key
 
 
-def get_additional_quota_lookup_keys(
-    *,
-    quota_key: str | None = None,
-    limit_name: str | None = None,
-    metered_feature: str | None = None,
-) -> frozenset[str] | None:
-    (
-        by_quota_key,
-        _model_to_quota_key,
-        _model_to_definition,
-        _alias_to_quota_key,
-        _quota_key_alias_to_quota_key,
-    ) = _definition_maps_for_path(str(_registry_path()))
-    resolved_key = canonicalize_additional_quota_key(
-        quota_key=quota_key,
-        limit_name=limit_name,
-        metered_feature=metered_feature,
-    )
-    if resolved_key is None:
-        return None
-    definition = by_quota_key.get(resolved_key)
-    if definition is None:
-        return frozenset({resolved_key})
-    return frozenset({resolved_key, *definition.quota_key_aliases})
-
-
 def get_additional_quota_key_for_model(model: str | None) -> str | None:
     return canonicalize_additional_quota_key(model=model)
 
 
-def get_additional_quota_definition_for_model(model: str | None) -> AdditionalQuotaDefinition | None:
-    _, _, model_to_definition, _, _ = _definition_maps_for_path(str(_registry_path()))
-    normalized = _normalize_identifier(model)
-    if normalized is None:
-        return None
-    return model_to_definition.get(normalized)
-
-
 def get_additional_quota_definition(quota_key: str | None) -> AdditionalQuotaDefinition | None:
-    by_quota_key, _, _, _, _ = _definition_maps_for_path(str(_registry_path()))
+    by_quota_key, _, _, _ = _definition_maps_for_path(str(_registry_path()))
     resolved_key = canonicalize_additional_quota_key(quota_key=quota_key)
     if resolved_key is None:
         return None
@@ -311,22 +274,9 @@ def get_additional_quota_query_scope(
 
 
 def get_additional_display_label_for_quota_key(quota_key: str | None) -> str | None:
-    by_quota_key, _, _, _, _ = _definition_maps_for_path(str(_registry_path()))
+    by_quota_key, _, _, _ = _definition_maps_for_path(str(_registry_path()))
     resolved_key = canonicalize_additional_quota_key(quota_key=quota_key)
     if resolved_key is None:
         return None
     definition = by_quota_key.get(resolved_key)
     return definition.display_label if definition is not None else None
-
-
-def get_additional_display_label(
-    *,
-    quota_key: str | None = None,
-    limit_name: str | None = None,
-    metered_feature: str | None = None,
-) -> str | None:
-    resolved_key = canonicalize_additional_quota_key(
-        limit_name=limit_name,
-        metered_feature=metered_feature,
-    )
-    return get_additional_display_label_for_quota_key(quota_key or resolved_key)

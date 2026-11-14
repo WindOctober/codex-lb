@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Literal
 
 from app.core.openai.requests import ResponsesRequest
+from app.db.models import StickySessionKind
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy._service.affinity import (
     _sticky_key_from_session_header,
@@ -32,6 +33,16 @@ def _make_http_bridge_session_key(
     forwarded_affinity_kind: str | None = None,
     forwarded_affinity_key: str | None = None,
 ) -> _HTTPBridgeSessionKey:
+    if affinity.session_policy_id is not None:
+        if affinity.key is None:
+            raise ValueError("Canonical Codex affinity requires a non-empty key")
+        return _HTTPBridgeSessionKey(
+            affinity_kind=StickySessionKind.CODEX_SESSION.value,
+            affinity_key=affinity.transport_key or affinity.key,
+            api_key_id=api_key.id if api_key is not None else None,
+            strength="hard",
+        )
+
     forwarded_key = (
         _forwarded_http_bridge_session_key(
             headers,

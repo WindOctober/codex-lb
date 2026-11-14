@@ -385,6 +385,7 @@ async def test_regenerated_key_old_token_rejected_immediately() -> None:
         last_used_at=None,
     )
     old_row = SimpleNamespace(
+        codex_risk_routing_mode="classify_once",
         id="key-regen-1",
         name="test-regen",
         key_hash=old_key_hash,
@@ -401,6 +402,7 @@ async def test_regenerated_key_old_token_rejected_immediately() -> None:
     )
     new_plain = "sk-clb-new-key-regen"
     new_row = SimpleNamespace(
+        codex_risk_routing_mode="classify_once",
         id="key-regen-1",
         name="test-regen",
         key_hash=hashlib.sha256(new_plain.encode()).hexdigest(),
@@ -456,6 +458,7 @@ async def test_deactivated_key_rejected_immediately() -> None:
         last_used_at=None,
     )
     deactivated_row = SimpleNamespace(
+        codex_risk_routing_mode="classify_once",
         id="key-deact-1",
         name="test-deactivate",
         key_hash=key_hash,

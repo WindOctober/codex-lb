@@ -102,6 +102,7 @@ async def test_api_keys_crud_and_regenerate(async_client):
     assert payload["key"].startswith("sk-clb-")
     assert payload["accountAssignmentScopeEnabled"] is False
     assert payload["assignedAccountIds"] == []
+    assert payload["codexRiskRoutingMode"] == "classify_once"
     assert len(payload["limits"]) == 1
     assert payload["limits"][0]["limitType"] == "total_tokens"
     assert payload["limits"][0]["maxValue"] == 1000
@@ -124,12 +125,14 @@ async def test_api_keys_crud_and_regenerate(async_client):
         json={
             "name": "prod-key",
             "isActive": False,
+            "codexRiskRoutingMode": "reactive_non_kyc",
         },
     )
     assert updated.status_code == 200
     updated_payload = updated.json()
     assert updated_payload["name"] == "prod-key"
     assert updated_payload["isActive"] is False
+    assert updated_payload["codexRiskRoutingMode"] == "reactive_non_kyc"
 
     regenerated = await async_client.post(f"/api/api-keys/{key_id}/regenerate")
     assert regenerated.status_code == 200

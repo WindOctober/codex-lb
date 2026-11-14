@@ -13,7 +13,7 @@ import pytest
 
 from app.core.clients.proxy import ProxyResponseError
 from app.core.config.settings import Settings
-from app.db.models import AccountStatus
+from app.db.models import LEGACY_STICKY_TENANT_ID, AccountStatus
 from app.modules.proxy import service as proxy_service
 from app.modules.proxy.account_concurrency import AccountModelConcurrencyLimiter
 from app.modules.proxy.load_balancer import AccountSelection
@@ -62,6 +62,53 @@ class _FakeSettingsCache:
             routing_strategy="high_waterline",
             sticky_reallocation_budget_threshold_pct=85.0,
         )
+
+
+@pytest.mark.parametrize(
+    ("sticky_tenant_id", "expected_tenant_id"),
+    [
+        (None, LEGACY_STICKY_TENANT_ID),
+        ("tenant:custom", "tenant:custom"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_account_selection_budget_forwards_sticky_tenant_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+    sticky_tenant_id: str | None,
+    expected_tenant_id: str,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    captured: list[dict[str, object]] = []
+    account = cast(Any, SimpleNamespace(id="tenant-account", status=AccountStatus.ACTIVE))
+
+    class FakeLoadBalancer:
+        async def select_account(self, **kwargs: object) -> AccountSelection:
+            captured.append(dict(kwargs))
+            return AccountSelection(account=account, error_message=None)
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _FakeSettingsCache())
+    service._load_balancer = cast(Any, FakeLoadBalancer())
+    if sticky_tenant_id is None:
+        selection = await service._select_account_with_budget(
+            time.monotonic() + 5.0,
+            request_id="req-sticky-tenant",
+            kind="stream",
+            sticky_key="shared-key",
+            sticky_kind=proxy_service.StickySessionKind.CODEX_SESSION,
+        )
+    else:
+        selection = await service._select_account_with_budget(
+            time.monotonic() + 5.0,
+            request_id="req-sticky-tenant",
+            kind="stream",
+            sticky_key="shared-key",
+            sticky_kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            sticky_tenant_id=sticky_tenant_id,
+        )
+
+    assert selection.account is account
+    assert captured[0]["sticky_tenant_id"] == expected_tenant_id
 
 
 def _pressure_bridge_session(
@@ -117,6 +164,99 @@ def test_account_model_concurrency_limiter_enforces_limit_and_releases_once() ->
     reacquired = limiter.try_acquire(account_id="acc-1", model="gpt-5.5", limit=1)
     assert reacquired is not None
     reacquired.release()
+
+
+def test_account_model_concurrency_limiter_exposes_model_scoped_snapshot() -> None:
+    limiter = AccountModelConcurrencyLimiter()
+    first = limiter.try_acquire(account_id="acc-a", model="gpt-5.5", limit=4)
+    second = limiter.try_acquire(account_id="acc-a", model="gpt-5.5", limit=4)
+    other = limiter.try_acquire(account_id="acc-b", model="gpt-5.6-sol", limit=4)
+    assert first is not None
+    assert second is not None
+    assert other is not None
+
+    assert limiter.active_counts(model="gpt-5.5") == {"acc-a": 2}
+
+    first.release()
+    second.release()
+    other.release()
+
+
+def test_account_model_load_ratios_include_http_bridge_session_pressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    settings = Settings(
+        proxy_account_model_concurrency_limit=4,
+        proxy_http_bridge_account_model_connect_limit=2,
+        proxy_http_bridge_account_model_session_limit=2,
+    )
+    monkeypatch.setattr(service, "_proxy_runtime_settings", lambda: settings)
+    request_a_1 = service._account_model_concurrency.try_acquire(account_id="acc-a", model="gpt-5.5", limit=4)
+    request_a_2 = service._account_model_concurrency.try_acquire(account_id="acc-a", model="gpt-5.5", limit=4)
+    request_b = service._account_model_concurrency.try_acquire(account_id="acc-b", model="gpt-5.5", limit=4)
+    session_b = service._http_bridge_account_model_sessions.try_acquire(
+        account_id="acc-b",
+        model="gpt-5.5",
+        limit=2,
+    )
+    assert all(lease is not None for lease in (request_a_1, request_a_2, request_b, session_b))
+
+    assert service._account_model_load_ratios(
+        "gpt-5.5",
+        include_http_bridge_pressure=False,
+    ) == {"acc-a": 0.5, "acc-b": 0.25}
+    assert service._account_model_load_ratios(
+        "gpt-5.5",
+        include_http_bridge_pressure=True,
+    ) == {"acc-a": 1.0, "acc-b": 0.5}
+
+    for lease in (request_a_1, request_a_2, request_b, session_b):
+        assert lease is not None
+        lease.release()
+
+
+@pytest.mark.asyncio
+async def test_least_loaded_selection_forwards_current_load_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    settings = Settings(proxy_account_model_concurrency_limit=4)
+    lease = service._account_model_concurrency.try_acquire(account_id="acc-busy", model="gpt-5.5", limit=4)
+    assert lease is not None
+    captured: list[dict[str, object]] = []
+    account = cast(Any, SimpleNamespace(id="acc-idle", status=AccountStatus.ACTIVE))
+
+    class FakeLoadBalancer:
+        async def select_account(self, **kwargs: object) -> AccountSelection:
+            captured.append(dict(kwargs))
+            return AccountSelection(account=account, error_message=None)
+
+    class FakeSettingsCache:
+        async def get(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                sticky_reallocation_budget_threshold_pct=95.0,
+                ignore_five_hour_limit=False,
+                starred_account_override_enabled=False,
+            )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: FakeSettingsCache())
+    service._load_balancer = cast(Any, FakeLoadBalancer())
+
+    try:
+        selection = await service._select_account_with_budget(
+            time.monotonic() + 5.0,
+            request_id="req-least-loaded",
+            kind="stream",
+            model="gpt-5.5",
+            routing_strategy="least_loaded",
+        )
+    finally:
+        lease.release()
+
+    assert selection.account is account
+    assert captured[0]["active_load_by_account"] == {"acc-busy": 0.25}
 
 
 def test_http_bridge_busy_parallel_selects_idle_existing_slot_when_pool_full() -> None:

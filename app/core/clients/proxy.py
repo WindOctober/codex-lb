@@ -214,21 +214,6 @@ _TRANSCRIBE_TOTAL_TIMEOUT_OVERRIDE: contextvars.ContextVar[float | None] = conte
 R = TypeVar("R")
 
 
-async def _call_with_service_circuit_breaker(
-    request: Awaitable[R],
-    *,
-    settings: Settings | None = None,
-    account_id: str | None = None,
-) -> R:
-    if not account_id:
-        return await request
-    effective_settings = settings or get_settings()
-    circuit_breaker = get_circuit_breaker_for_account(account_id, effective_settings)
-    if circuit_breaker is None:
-        return await request
-    return await circuit_breaker.call(request)
-
-
 @asynccontextmanager
 async def _service_circuit_breaker_context(
     cm: AsyncContextManager[aiohttp.ClientResponse],
@@ -1150,6 +1135,16 @@ def _has_native_codex_transport_headers(headers: Mapping[str, str]) -> bool:
     return any(key in normalized for key in _NATIVE_CODEX_STREAM_HEADER_KEYS)
 
 
+def _is_native_codex_request(headers: Mapping[str, str]) -> bool:
+    normalized = {key.lower(): value for key, value in headers.items()}
+    if _is_native_codex_originator(normalized.get("originator")):
+        return True
+    user_agent = normalized.get("user-agent", "").strip().lower()
+    return user_agent.startswith(
+        ("codex_cli_rs", "codex-tui", "codex_exec", "codex_sdk_ts", "codex_vscode", "codex desktop", "codex ")
+    )
+
+
 def _is_native_codex_originator(originator: str | None) -> bool:
     if originator is None:
         return False
@@ -1367,7 +1362,13 @@ async def _open_upstream_websocket(
             transport = conn.transport
             assert transport is not None
             reader = WebSocketDataQueue(conn_proto, 2**16, loop=session._loop)
-            conn_proto.set_parser(WebSocketReader(reader, max_msg_size), reader)
+            parser = WebSocketReader(
+                reader,
+                max_msg_size,
+                compress=False,
+                decode_text=True,
+            )
+            conn_proto.set_parser(parser, reader)
             writer = WebSocketWriter(conn_proto, transport, use_mask=True, compress=0, notakeover=False)
         except BaseException as exc:
             if circuit_breaker is not None and not _cb_recorded and isinstance(exc, Exception):
@@ -1829,23 +1830,11 @@ async def _resolve_safe_image_fetch_target(
     )
 
 
-async def _is_safe_image_fetch_url(url: str, *, connect_timeout: float) -> bool:
-    target = await _resolve_safe_image_fetch_target(url, connect_timeout=connect_timeout)
-    return target is not None
-
-
 def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         return ipaddress.ip_address(host)
     except ValueError:
         return None
-
-
-def _is_blocked_ip_literal(host: str) -> bool:
-    ip = _parse_ip_literal(host)
-    if ip is None:
-        return False
-    return _is_disallowed_ip(ip)
 
 
 async def _resolve_global_ips(host: str, *, timeout_seconds: float) -> list[str] | None:
@@ -1878,11 +1867,6 @@ async def _resolve_global_ips(host: str, *, timeout_seconds: float) -> list[str]
         seen.add(normalized_ip)
         resolved_ips.append(normalized_ip)
     return resolved_ips or None
-
-
-async def _resolves_to_blocked_ip(host: str, *, timeout_seconds: float) -> bool:
-    resolved_ips = await _resolve_global_ips(host, timeout_seconds=timeout_seconds)
-    return resolved_ips is None
 
 
 def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

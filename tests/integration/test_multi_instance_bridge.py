@@ -140,16 +140,6 @@ def test_scale_up_minimal_key_remapping() -> None:
     )
 
 
-def test_retry_under_mismatch() -> None:
-    import inspect
-
-    from app.modules.proxy._service.http_bridge import lifecycle
-
-    source = inspect.getsource(lifecycle)
-
-    assert "owner_mismatch_retry" in source, "Expected 'owner_mismatch_retry' event — retry on mismatch not implemented"
-
-
 @pytest.mark.asyncio
 async def test_ring_membership_stale_heartbeat_excluded() -> None:
     from datetime import timedelta

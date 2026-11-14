@@ -211,6 +211,7 @@ class _HTTPBridgeSessionCreateMixin:
                 api_key=api_key,
                 sticky_key=affinity.key,
                 sticky_kind=affinity.kind,
+                legacy_sticky_key=affinity.legacy_sticky_key,
                 reallocate_sticky=affinity.reallocate_sticky,
                 sticky_max_age_seconds=affinity.max_age_seconds,
                 prefer_earlier_reset_accounts=settings.prefer_earlier_reset_accounts,
@@ -219,6 +220,9 @@ class _HTTPBridgeSessionCreateMixin:
                 exclude_account_ids=excluded_account_ids,
                 preferred_account_id=preferred_candidate_id,
                 required_upstream_wire_api=affinity.required_upstream_wire_api,
+                sticky_tenant_id=affinity.tenant_id,
+                codex_session_policy_id=affinity.session_policy_id,
+                codex_turn_risk_verdict=affinity.turn_risk_verdict,
             )
             trace.add_elapsed("select_account_ms", select_account_started_at)
             selected_account = selection.account
@@ -580,6 +584,8 @@ class _HTTPBridgeSessionCreateMixin:
                 upstream_turn_state=_upstream_turn_state_from_socket(upstream),
                 downstream_turn_state=None,
                 client_kind=_http_bridge_client_kind(connect_headers, key=key),
+                recovery_probe=selection.recovery_probe,
+                recovery_probe_origin=selection.recovery_probe,
             )
             session.upstream_reader = asyncio.create_task(self._relay_http_bridge_upstream_messages(session))
         except BaseException:
