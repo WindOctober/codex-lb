@@ -51,10 +51,6 @@ def log_bootstrap_token(logger: logging.Logger, token: str, *, reason: str = "fi
     )
 
 
-async def get_active_bootstrap_token() -> str | None:
-    return _get_manual_bootstrap_token()
-
-
 async def _get_shared_bootstrap_state() -> tuple[str | None, bytes | None, bytes | None]:
     async with SessionLocal() as session:
         settings = await DashboardAuthRepository(session).get_settings()
@@ -68,17 +64,6 @@ async def has_active_bootstrap_token() -> bool:
 
     password_hash, _, bootstrap_token_hash = await _get_shared_bootstrap_state()
     return password_hash is None and bootstrap_token_hash is not None
-
-
-async def validate_bootstrap_token(submitted_token: str) -> bool:
-    manual = _get_manual_bootstrap_token()
-    if manual is not None:
-        return compare_digest(submitted_token.encode("utf-8"), manual.encode("utf-8"))
-
-    password_hash, _, bootstrap_token_hash = await _get_shared_bootstrap_state()
-    if password_hash is not None or bootstrap_token_hash is None:
-        return False
-    return compare_digest(_hash_bootstrap_token(submitted_token), bootstrap_token_hash)
 
 
 async def get_bootstrap_validation_status(submitted_token: str) -> str:

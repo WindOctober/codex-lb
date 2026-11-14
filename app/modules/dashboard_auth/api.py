@@ -464,12 +464,7 @@ async def disable_totp(
 
 
 @router.post("/logout")
-async def logout_dashboard(
-    request: Request,
-    context: DashboardAuthContext = Depends(get_dashboard_auth_context),
-) -> JSONResponse:
-    session_id = request.cookies.get(DASHBOARD_SESSION_COOKIE)
-    context.service.logout(session_id)
+async def logout_dashboard() -> JSONResponse:
     response = JSONResponse(status_code=200, content={"status": "ok"})
     response.delete_cookie(key=DASHBOARD_SESSION_COOKIE, path="/")
     return response

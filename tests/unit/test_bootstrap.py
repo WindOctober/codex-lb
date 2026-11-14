@@ -81,15 +81,17 @@ async def test_has_active_bootstrap_token_returns_false_when_nothing_configured(
 
 
 @pytest.mark.asyncio
-async def test_validate_bootstrap_token_accepts_non_ascii_manual_env_token(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_bootstrap_validation_status_accepts_non_ascii_manual_env_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _patch_settings(monkeypatch, token="부트스트랩-토큰")
     _patch_shared_state(monkeypatch, password_hash=None, bootstrap_token_encrypted=None, bootstrap_token_hash=None)
 
-    assert await bootstrap_module.validate_bootstrap_token("부트스트랩-토큰") is True
+    assert await bootstrap_module.get_bootstrap_validation_status("부트스트랩-토큰") == "valid"
 
 
 @pytest.mark.asyncio
-async def test_validate_bootstrap_token_checks_stored_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_bootstrap_validation_status_checks_stored_hash(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_settings(monkeypatch, token=None)
     _patch_shared_state(
         monkeypatch,
@@ -98,8 +100,8 @@ async def test_validate_bootstrap_token_checks_stored_hash(monkeypatch: pytest.M
         bootstrap_token_hash=hashlib.sha256("shared-auto-token".encode("utf-8")).digest(),
     )
 
-    assert await bootstrap_module.validate_bootstrap_token("shared-auto-token") is True
-    assert await bootstrap_module.validate_bootstrap_token("wrong-token") is False
+    assert await bootstrap_module.get_bootstrap_validation_status("shared-auto-token") == "valid"
+    assert await bootstrap_module.get_bootstrap_validation_status("wrong-token") == "invalid"
 
 
 @pytest.mark.asyncio
@@ -113,7 +115,7 @@ async def test_has_active_bootstrap_token_reads_uncached_shared_state(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_validate_bootstrap_token_reads_uncached_shared_state(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_bootstrap_validation_status_reads_uncached_shared_state(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_settings(monkeypatch, token=None)
     _patch_shared_state(
         monkeypatch,
@@ -122,7 +124,7 @@ async def test_validate_bootstrap_token_reads_uncached_shared_state(monkeypatch:
         bootstrap_token_hash=hashlib.sha256("shared-auto-token".encode("utf-8")).digest(),
     )
 
-    assert await bootstrap_module.validate_bootstrap_token("shared-auto-token") is True
+    assert await bootstrap_module.get_bootstrap_validation_status("shared-auto-token") == "valid"
 
 
 @pytest.mark.asyncio

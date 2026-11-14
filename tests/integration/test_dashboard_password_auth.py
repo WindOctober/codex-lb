@@ -36,6 +36,9 @@ async def test_password_endpoints_setup_login_change_remove(async_client):
 
     logout = await async_client.post("/api/dashboard-auth/logout", json={})
     assert logout.status_code == 200
+    assert logout.json() == {"status": "ok"}
+    assert "Max-Age=0" in logout.headers["set-cookie"]
+    assert "Path=/" in logout.headers["set-cookie"]
 
     invalid_login = await async_client.post(
         "/api/dashboard-auth/password/login",

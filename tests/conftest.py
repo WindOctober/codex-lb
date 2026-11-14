@@ -19,8 +19,16 @@ os.environ["CODEX_LB_DATABASE_URL"] = os.environ.get(
 os.environ["CODEX_LB_UPSTREAM_BASE_URL"] = "https://example.invalid/backend-api"
 os.environ["CODEX_LB_USAGE_REFRESH_ENABLED"] = "false"
 os.environ["CODEX_LB_MODEL_REGISTRY_ENABLED"] = "false"
+os.environ["CODEX_LB_ACCOUNT_QUALITY_MONITOR_ENABLED"] = "false"
 os.environ["CODEX_LB_STICKY_SESSION_CLEANUP_ENABLED"] = "false"
 os.environ["CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED"] = "false"
+
+from app.core.config.settings import Settings, get_settings  # noqa: E402
+
+# Test configuration must not inherit deployment-local routing/auth switches.
+# Explicit test environment variables and per-test overrides still apply.
+Settings.model_config["env_file"] = None
+get_settings.cache_clear()
 
 from app.db.models import Base  # noqa: E402
 from app.db.session import engine  # noqa: E402

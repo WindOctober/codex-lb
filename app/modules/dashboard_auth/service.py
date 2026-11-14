@@ -130,16 +130,6 @@ class DashboardSessionStore:
             return False
         return state.password_verified
 
-    def is_totp_verified(self, session_id: str | None) -> bool:
-        state = self.get(session_id)
-        if state is None:
-            return False
-        return state.totp_verified
-
-    def delete(self, session_id: str | None) -> None:
-        # Stateless: deletion is handled by clearing the cookie client-side.
-        return
-
 
 class DashboardAuthService:
     def __init__(self, repository: DashboardAuthRepositoryProtocol, session_store: DashboardSessionStore) -> None:
@@ -289,9 +279,6 @@ class DashboardAuthService:
             raise TotpInvalidCodeError("Invalid TOTP code")
         await self._repository.set_totp_secret(None)
         AuditService.log_async("totp_disabled", actor_ip=actor_ip)
-
-    def logout(self, session_id: str | None) -> None:
-        self._session_store.delete(session_id)
 
 
 _dashboard_session_store = DashboardSessionStore()

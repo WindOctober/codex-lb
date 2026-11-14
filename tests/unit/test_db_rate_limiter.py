@@ -38,10 +38,12 @@ async def test_single_instance_blocks_after_eight_attempts(
 
     async with async_session_factory() as session:
         for _ in range(8):
-            await limiter.check_and_record("ip:single", session)
+            await limiter.check_and_increment("ip:single", session)
 
         with pytest.raises(DashboardRateLimitError):
-            await limiter.check_and_record("ip:single", session)
+            await limiter.check_and_increment("ip:single", session)
+
+        assert await session.scalar(sa.select(sa.func.count()).select_from(RateLimitAttempt)) == 8
 
 
 @pytest.mark.asyncio
@@ -53,15 +55,15 @@ async def test_cross_replica_combined_attempts_are_enforced(
 
     async with async_session_factory() as session_one:
         for _ in range(4):
-            await replica_one.check_and_record("ip:replica", session_one)
+            await replica_one.check_and_increment("ip:replica", session_one)
 
     async with async_session_factory() as session_two:
         for _ in range(4):
-            await replica_two.check_and_record("ip:replica", session_two)
+            await replica_two.check_and_increment("ip:replica", session_two)
 
     async with async_session_factory() as session_one_again:
         with pytest.raises(DashboardRateLimitError):
-            await replica_one.check_and_record("ip:replica", session_one_again)
+            await replica_one.check_and_increment("ip:replica", session_one_again)
 
 
 @pytest.mark.asyncio
@@ -79,9 +81,9 @@ async def test_window_expiry_ignores_old_attempts(
         session.add(old_attempt)
         await session.commit()
 
-        await limiter.check_and_record("ip:expired", session)
+        await limiter.check_and_increment("ip:expired", session)
         with pytest.raises(DashboardRateLimitError):
-            await limiter.check_and_record("ip:expired", session)
+            await limiter.check_and_increment("ip:expired", session)
 
 
 def test_migration_upgrade_downgrade_upgrade_is_reversible(tmp_path: Path) -> None:
@@ -102,9 +104,6 @@ def test_migration_upgrade_downgrade_upgrade_is_reversible(tmp_path: Path) -> No
         engine.dispose()
 
 
-# RED (xfail) tests proving the bug: successful logins are counted toward lockout
-
-
 @pytest.mark.asyncio
 async def test_successful_login_not_counted_toward_lockout(
     async_session_factory: async_sessionmaker[AsyncSession],
@@ -113,13 +112,13 @@ async def test_successful_login_not_counted_toward_lockout(
     limiter = DatabaseRateLimiter(max_attempts=8, window_seconds=60, type="password")
 
     async with async_session_factory() as session:
-        # Simulate 8 successful logins: check (no record) then clear on success
+        # Match production admission followed by successful authentication.
         for _ in range(8):
-            await limiter.check("ip:success-test", session)
+            await limiter.check_and_increment("ip:success-test", session)
             await limiter.clear_for_key("ip:success-test", session)
 
-        # A 9th successful login must still be allowed — counter stays at 0
-        await limiter.check("ip:success-test", session)
+        assert await session.scalar(sa.select(sa.func.count()).select_from(RateLimitAttempt)) == 0
+        await limiter.check_and_increment("ip:success-test", session)
 
 
 @pytest.mark.asyncio
@@ -132,48 +131,9 @@ async def test_clear_for_key_resets_lockout(
     async with async_session_factory() as session:
         # Record 8 failed attempts
         for _ in range(8):
-            await limiter.check_and_record("ip:clear-test", session)
+            await limiter.check_and_increment("ip:clear-test", session)
 
-        # clear_for_key doesn't exist yet — this will raise AttributeError (xfail)
         await limiter.clear_for_key("ip:clear-test", session)
 
         # After clearing, should be able to attempt again
-        await limiter.check_and_record("ip:clear-test", session)
-
-
-@pytest.mark.asyncio
-async def test_check_only_does_not_increment_counter(
-    async_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """check() should only read, not write to the attempts table."""
-    limiter = DatabaseRateLimiter(max_attempts=2, window_seconds=60, type="password")
-
-    async with async_session_factory() as session:
-        # check() without recording — 10 checks should NOT block
-        for _ in range(10):
-            await limiter.check("ip:check-only", session)
-
-        # Still able to record
-        await limiter.check_and_record("ip:check-only", session)
-
-
-@pytest.mark.asyncio
-async def test_record_failure_only_counts_failures(
-    async_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """record_failure() should be the method called only when authentication fails."""
-    limiter = DatabaseRateLimiter(max_attempts=3, window_seconds=60, type="password")
-
-    async with async_session_factory() as session:
-        # 2 failures recorded explicitly
-        await limiter.record_failure("ip:failure-test", session)
-        await limiter.record_failure("ip:failure-test", session)
-
-        # 1 success (clear) in between
-        await limiter.clear_for_key("ip:failure-test", session)
-
-        # 1 more failure after success — should only be 1 total
-        await limiter.record_failure("ip:failure-test", session)
-
-        # Should NOT be blocked (only 1 failure since last success)
-        await limiter.check("ip:failure-test", session)
+        await limiter.check_and_increment("ip:clear-test", session)

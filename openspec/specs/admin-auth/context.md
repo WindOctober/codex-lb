@@ -49,9 +49,19 @@ Requests from localhost (127.0.0.1, ::1) bypass bootstrap entirely — no token 
 
 Stateless encrypted cookies using Fernet. Session payload: `{exp, pw, tv}`. TTL: 12 hours. No server-side session storage.
 
+Logout expires the browser cookie directly. It does not acquire a database session
+to call a no-op service/store deletion, and it does not claim to revoke a copied
+stateless cookie server-side; the existing expiry and verification rules still apply.
+
 ## Rate Limiting
 
 Password login and TOTP verification: max 8 attempts per 60-second window per client IP. Stored in `rate_limit_attempts` table. Returns 429 with `Retry-After` header.
+
+Admission uses `check_and_increment` atomically before verification; success clears
+the counter. Rejected admission does not append another attempt. The obsolete
+read-only/check-and-record/failure-only methods were removed after their useful
+regressions were moved to the live admission and clearing API. This avoids tests
+exercising an alternative lockout algorithm that authentication never calls.
 
 ## Audit Logging
 

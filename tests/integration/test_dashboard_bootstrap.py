@@ -190,11 +190,11 @@ async def test_existing_auto_token_is_reused_on_restart(monkeypatch: pytest.Monk
     async with first_app.router.lifespan_context(first_app):
         pass
 
-    assert await bootstrap_module.validate_bootstrap_token(_AUTO_BOOTSTRAP_TOKEN) is True
+    assert await bootstrap_module.get_bootstrap_validation_status(_AUTO_BOOTSTRAP_TOKEN) == "valid"
 
     async with second_app.router.lifespan_context(second_app):
-        assert await bootstrap_module.validate_bootstrap_token(_AUTO_BOOTSTRAP_TOKEN) is True
-        assert await bootstrap_module.validate_bootstrap_token(_ROTATED_BOOTSTRAP_TOKEN) is False
+        assert await bootstrap_module.get_bootstrap_validation_status(_AUTO_BOOTSTRAP_TOKEN) == "valid"
+        assert await bootstrap_module.get_bootstrap_validation_status(_ROTATED_BOOTSTRAP_TOKEN) == "invalid"
 
 
 @pytest.mark.asyncio

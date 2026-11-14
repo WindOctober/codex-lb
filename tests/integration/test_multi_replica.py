@@ -29,14 +29,14 @@ async def test_cross_instance_rate_limiting(db_session):
     key = "test-multi-replica-ip"
 
     for _ in range(4):
-        await instance1.check_and_record(key, db_session)
+        await instance1.check_and_increment(key, db_session)
 
     async with SessionLocal() as instance2_session:
         for _ in range(4):
-            await instance2.check_and_record(key, instance2_session)
+            await instance2.check_and_increment(key, instance2_session)
 
         with pytest.raises(DashboardRateLimitError):
-            await instance2.check_and_record(key, instance2_session)
+            await instance2.check_and_increment(key, instance2_session)
 
 
 @pytest.mark.asyncio
