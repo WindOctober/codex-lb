@@ -82,6 +82,8 @@ python_bin() {
 GATEWAY_BIND="$(config_value CODEX_LB_GATEWAY_BIND "127.0.0.1:2455")"
 GATEWAY_HOST="$(host_from_bind "$GATEWAY_BIND")"
 GATEWAY_PORT="$(port_from_bind "$GATEWAY_BIND")"
+CADDY_BIND_ADDR="$(config_value CODEX_LB_CADDY_BIND_ADDR "$GATEWAY_HOST")"
+CADDY_LAN_BIND_ADDR="$(config_value CODEX_LB_CADDY_LAN_BIND_ADDR "")"
 BACKEND_HOST="$(config_value CODEX_LB_BACKEND_HOST "127.0.0.1")"
 BACKEND_PORT="$(config_value CODEX_LB_BACKEND_PORT "2456")"
 BACKEND_UPSTREAM="$(config_value CODEX_LB_BACKEND_UPSTREAM "${BACKEND_HOST}:${BACKEND_PORT}")"
@@ -158,7 +160,7 @@ EOF
 }
 
 require_primary_stop_confirmation() {
-  [[ "$ACTION" == "stop" ]] || return
+  [[ "$ACTION" == "stop" ]] || return 0
   if [[ "$GATEWAY_PORT" != "$PRIMARY_GATEWAY_PORT" && "$BACKEND_PORT" != "$PRIMARY_BACKEND_PORT" ]]; then
     return
   fi
@@ -480,6 +482,8 @@ start_caddy() {
     "XDG_DATA_HOME=${ROOT_DIR}/var/caddy/data"
     "CODEX_LB_GATEWAY_BIND=${GATEWAY_BIND}"
     "CODEX_LB_GATEWAY_PORT=${GATEWAY_PORT}"
+    "CODEX_LB_CADDY_BIND_ADDR=${CADDY_BIND_ADDR}"
+    "CODEX_LB_CADDY_LAN_BIND_ADDR=${CADDY_LAN_BIND_ADDR}"
     "CODEX_LB_BACKEND_UPSTREAM=${BACKEND_UPSTREAM}"
     "CODEX_LB_CADDY_ACCESS_LOG=${CADDY_ACCESS_LOG}"
     "$CADDY_BIN"

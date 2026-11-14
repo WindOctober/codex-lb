@@ -34,7 +34,8 @@ LOG_FILE="${MIHOMO_LOG_FILE:-$ROOT_DIR/var/log/verge-mihomo.log}"
 PID_FILE="${MIHOMO_PID_FILE:-$ROOT_DIR/var/run/verge-mihomo.pid}"
 PROXY_URL="${MIHOMO_PROXY_URL:-http://127.0.0.1:7897}"
 CONTROLLER_URL="${MIHOMO_CONTROLLER_URL:-http://127.0.0.1:9097}"
-OPENAI_PROBE_URL="${MIHOMO_OPENAI_PROBE_URL:-https://api.openai.com/v1/models}"
+OPENAI_PROBE_URL="${MIHOMO_OPENAI_PROBE_URL:-https://chatgpt.com/}"
+OPENAI_SELECTION="${MIHOMO_OPENAI_SELECTION:-OpenAI-Auto}"
 
 mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PID_FILE")"
 
@@ -58,6 +59,17 @@ proxy_works() {
   [[ "$status" == "200" || "$status" == "401" || "$status" == "403" ]]
 }
 
+wait_for_proxy() {
+  local attempt
+  for attempt in {1..8}; do
+    if proxy_works; then
+      return 0
+    fi
+    sleep 5
+  done
+  return 1
+}
+
 controller_secret() {
   "$ROOT_DIR/.venv/bin/python" - "$RUNTIME_CONFIG" <<'PY'
 from __future__ import annotations
@@ -72,18 +84,19 @@ print(data.get("secret") or "")
 PY
 }
 
-select_openai_auto() {
-  local secret header_args=()
-  secret="$(controller_secret)"
+select_openai_route() {
+  local secret selection_json header_args=()
+  secret="$(controller_secret)" || return 1
+  selection_json="$("$ROOT_DIR/.venv/bin/python" -c 'import json, sys; print(json.dumps({"name": sys.argv[1]}))' "$OPENAI_SELECTION")" || return 1
   if [[ -n "$secret" ]]; then
     header_args=(-H "Authorization: Bearer ${secret}")
   fi
-  curl -fsS \
+  curl -fsS --connect-timeout 4 --max-time 10 \
     "${header_args[@]}" \
     -H "Content-Type: application/json" \
     -X PUT \
-    --data '{"name":"OpenAI-Auto"}' \
-    "${CONTROLLER_URL}/proxies/OpenAI" >/dev/null || true
+    --data "$selection_json" \
+    "${CONTROLLER_URL}/proxies/OpenAI" >/dev/null
 }
 
 write_runtime_config() {
@@ -134,33 +147,19 @@ for group_name in ("US", "美国", "United States"):
 for node in nodes_matching(("美国", "United States", "US")):
     append_unique(us_nodes, node)
 
-auto_nodes: list[str] = us_nodes
+auto_nodes: list[str] = list(us_nodes)
 
-if not auto_nodes:
-    for group_name in ("JP", "SG", "TW", "HK"):
-        group = by_name.get(group_name) or {}
-        for node in group.get("proxies") or []:
-            if isinstance(node, str):
-                append_unique(auto_nodes, node)
-
-if not auto_nodes:
-    keywords = (
-        "日本",
-        "Japan",
-        "JP",
-        "新加坡",
-        "Singapore",
-        "SG",
-        "台湾",
-        "Taiwan",
-        "TW",
-        "香港",
-        "Hong Kong",
-        "HK",
-    )
-    for node in proxy_names:
-        if any(keyword in node for keyword in keywords):
+# Keep Taiwan exits in the OpenAI pool as a regional fallback. The provider's
+# US exits can all be reachable at the tunnel layer while still failing the
+# ChatGPT TLS handshake, so a US-only URL-test group can report no usable route.
+for group_name in ("TW", "台湾", "Taiwan"):
+    group = by_name.get(group_name) or {}
+    for node in group.get("proxies") or []:
+        if isinstance(node, str):
             append_unique(auto_nodes, node)
+
+for node in nodes_matching(("台湾", "Taiwan", "TW")):
+    append_unique(auto_nodes, node)
 
 if not auto_nodes:
     auto_nodes = proxy_names
@@ -233,9 +232,12 @@ if ! proxy_works; then
   sleep 2
 fi
 
-select_openai_auto
+if ! select_openai_route; then
+  echo "Mihomo controller rejected OpenAI route selection" >&2
+  exit 1
+fi
 
-if ! proxy_works; then
+if ! wait_for_proxy; then
   echo "Mihomo proxy is not healthy at $PROXY_URL for $OPENAI_PROBE_URL" >&2
   tail -n 40 "$LOG_FILE" >&2 || true
   exit 1

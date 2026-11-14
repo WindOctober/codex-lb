@@ -5,7 +5,7 @@
 }
 
 http://:{$CODEX_LB_GATEWAY_PORT:2455} {
-	bind {$CODEX_LB_CADDY_BIND_ADDR:127.0.0.1}
+	bind {$CODEX_LB_CADDY_BIND_ADDR:127.0.0.1} {$CODEX_LB_CADDY_LAN_BIND_ADDR:}
 
 	log {
 		output file {$CODEX_LB_CADDY_ACCESS_LOG:var/log/caddy/access.log}
