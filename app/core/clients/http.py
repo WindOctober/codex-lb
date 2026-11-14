@@ -6,6 +6,7 @@ import aiohttp
 from aiohttp_retry import RetryClient
 
 from app.core.config.settings import get_settings
+from app.core.types import JsonObject
 
 
 @dataclass(slots=True)
@@ -67,3 +68,12 @@ def get_http_client() -> HttpClient:
     if _http_client is None:
         raise RuntimeError("HTTP client not initialized")
     return _http_client
+
+
+async def read_json_object_or_error(resp: aiohttp.ClientResponse) -> JsonObject:
+    try:
+        data = await resp.json(content_type=None)
+    except Exception:
+        text = await resp.text()
+        return {"error": {"message": text.strip()}}
+    return data if isinstance(data, dict) else {"error": {"message": str(data)}}

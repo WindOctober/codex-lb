@@ -47,3 +47,23 @@ class DeviceCodePayload(BaseModel):
             if stripped.isdigit():
                 return int(stripped)
         raise ValueError("Invalid interval")
+
+
+def oauth_error_code(payload: OAuthTokenPayload) -> str | None:
+    error = payload.error
+    if isinstance(error, dict):
+        code = error.get("code") or error.get("error")
+        return code if isinstance(code, str) else None
+    if isinstance(error, str):
+        return error
+    return payload.error_code or payload.code
+
+
+def oauth_error_message(payload: OAuthTokenPayload) -> str | None:
+    error = payload.error
+    if isinstance(error, dict):
+        message = error.get("message") or error.get("error_description")
+        return message if isinstance(message, str) else None
+    if isinstance(error, str):
+        return payload.error_description or error
+    return payload.message

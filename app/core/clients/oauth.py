@@ -11,10 +11,9 @@ from urllib.parse import quote, urlencode
 import aiohttp
 from pydantic import ValidationError
 
-from app.core.auth.models import DeviceCodePayload, OAuthTokenPayload
-from app.core.clients.http import get_http_client
+from app.core.auth.models import DeviceCodePayload, OAuthTokenPayload, oauth_error_code, oauth_error_message
+from app.core.clients.http import get_http_client, read_json_object_or_error
 from app.core.config.settings import get_settings
-from app.core.types import JsonObject
 from app.core.utils.request_id import get_request_id
 
 logger = logging.getLogger(__name__)
@@ -116,7 +115,7 @@ async def exchange_authorization_code(
         headers=headers,
         timeout=timeout,
     ) as resp:
-        data = await _safe_json(resp)
+        data = await read_json_object_or_error(resp)
         try:
             payload = OAuthTokenPayload.model_validate(data)
         except ValidationError as exc:
@@ -157,7 +156,7 @@ async def request_device_code(
     if request_id:
         headers["x-request-id"] = request_id
     async with client_session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
-        data = await _safe_json(resp)
+        data = await read_json_object_or_error(resp)
         if resp.status >= 400:
             if resp.status == 404:
                 raise OAuthError(
@@ -225,7 +224,7 @@ async def exchange_device_token(
     if request_id:
         headers["x-request-id"] = request_id
     async with client_session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
-        data = await _safe_json(resp)
+        data = await read_json_object_or_error(resp)
         try:
             payload_data = OAuthTokenPayload.model_validate(data)
         except ValidationError as exc:
@@ -280,43 +279,14 @@ def _parse_tokens(payload: OAuthTokenPayload) -> OAuthTokens:
     )
 
 
-async def _safe_json(resp: aiohttp.ClientResponse) -> JsonObject:
-    try:
-        data = await resp.json(content_type=None)
-    except Exception:
-        text = await resp.text()
-        return {"error": {"message": text.strip()}}
-    return data if isinstance(data, dict) else {"error": {"message": str(data)}}
-
-
 def _oauth_error_from_payload(payload: OAuthTokenPayload, status_code: int) -> OAuthError:
-    code = _extract_error_code(payload) or f"http_{status_code}"
-    message = _extract_error_message(payload) or f"OAuth request failed ({status_code})"
+    code = oauth_error_code(payload) or f"http_{status_code}"
+    message = oauth_error_message(payload) or f"OAuth request failed ({status_code})"
     return OAuthError(code, message, status_code)
 
 
-def _extract_error_code(payload: OAuthTokenPayload) -> str | None:
-    error = payload.error
-    if isinstance(error, dict):
-        code = error.get("code") or error.get("error")
-        return code if isinstance(code, str) else None
-    if isinstance(error, str):
-        return error
-    return payload.error_code or payload.code
-
-
-def _extract_error_message(payload: OAuthTokenPayload) -> str | None:
-    error = payload.error
-    if isinstance(error, dict):
-        message = error.get("message") or error.get("error_description")
-        return message if isinstance(message, str) else None
-    if isinstance(error, str):
-        return payload.error_description or error
-    return payload.message
-
-
 def _is_pending_error(payload: OAuthTokenPayload) -> bool:
-    code = _extract_error_code(payload)
+    code = oauth_error_code(payload)
     if code in {"authorization_pending", "slow_down"}:
         return True
     status = payload.status

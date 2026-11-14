@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import TypedDict
 
 import aiohttp
 from aiohttp_retry import ExponentialRetry, RetryClient
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from app.core.clients.http import get_http_client
+from app.core.clients.http import get_http_client, read_json_object_or_error
 from app.core.config.settings import get_settings
 from app.core.egress import select_upstream_egress
 from app.core.types import JsonObject
@@ -21,7 +22,11 @@ RETRY_MAX_TIMEOUT = 2.0
 logger = logging.getLogger(__name__)
 
 
-def _egress_proxy_kwargs(proxy_url: str | None) -> dict[str, str]:
+class _EgressProxyOptions(TypedDict, total=False):
+    proxy: str
+
+
+def _egress_proxy_kwargs(proxy_url: str | None) -> _EgressProxyOptions:
     if proxy_url is None:
         return {}
     return {"proxy": proxy_url}
@@ -80,7 +85,7 @@ async def fetch_usage(
             retry_options=retry_options,
             **_egress_proxy_kwargs(egress.proxy_url if egress is not None else None),
         ) as resp:
-            data = await _safe_json(resp)
+            data = await read_json_object_or_error(resp)
             if resp.status >= 400:
                 code = _extract_error_code(data)
                 message = _extract_error_message(data) or f"Usage fetch failed ({resp.status})"
@@ -141,7 +146,7 @@ async def fetch_rate_limit_reset_credits(
             retry_options=retry_options,
             **_egress_proxy_kwargs(egress.proxy_url if egress is not None else None),
         ) as resp:
-            data = await _safe_json(resp)
+            data = await read_json_object_or_error(resp)
             if resp.status >= 400:
                 code = _extract_error_code(data)
                 message = _extract_error_message(data) or f"Reset credit fetch failed ({resp.status})"
@@ -206,7 +211,7 @@ async def consume_rate_limit_reset_credit(
             retry_options=retry_options,
             **_egress_proxy_kwargs(egress.proxy_url if egress is not None else None),
         ) as resp:
-            data = await _safe_json(resp)
+            data = await read_json_object_or_error(resp)
             if resp.status >= 400:
                 code = _extract_error_code(data)
                 message = _extract_error_message(data) or f"Reset credit consume failed ({resp.status})"
@@ -267,15 +272,6 @@ def _usage_headers(access_token: str, account_id: str | None) -> dict[str, str]:
     if account_id and not account_id.startswith(("email_", "local_")):
         headers["chatgpt-account-id"] = account_id
     return headers
-
-
-async def _safe_json(resp: aiohttp.ClientResponse) -> JsonObject:
-    try:
-        data = await resp.json(content_type=None)
-    except Exception:
-        text = await resp.text()
-        return {"error": {"message": text.strip()}}
-    return data if isinstance(data, dict) else {"error": {"message": str(data)}}
 
 
 def _extract_error_message(payload: JsonObject) -> str | None:

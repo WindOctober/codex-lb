@@ -9,11 +9,10 @@ import aiohttp
 from pydantic import ValidationError
 
 from app.core.auth import OpenAIAuthClaims, extract_id_token_claims
-from app.core.auth.models import OAuthTokenPayload
+from app.core.auth.models import OAuthTokenPayload, oauth_error_code, oauth_error_message
 from app.core.balancer import PERMANENT_FAILURE_CODES
-from app.core.clients.http import get_http_client
+from app.core.clients.http import get_http_client, read_json_object_or_error
 from app.core.config.settings import get_settings
-from app.core.types import JsonObject
 from app.core.utils.request_id import get_request_id
 from app.core.utils.time import to_utc_naive, utcnow
 
@@ -78,7 +77,7 @@ async def refresh_access_token(
     if request_id:
         headers["x-request-id"] = request_id
     async with client_session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
-        data = await _safe_json(resp)
+        data = await read_json_object_or_error(resp)
         try:
             payload_data = OAuthTokenPayload.model_validate(data)
         except ValidationError as exc:
@@ -122,18 +121,9 @@ def pop_token_refresh_timeout_override(token: contextvars.Token[float | None]) -
     _TOKEN_REFRESH_TIMEOUT_OVERRIDE.reset(token)
 
 
-async def _safe_json(resp: aiohttp.ClientResponse) -> JsonObject:
-    try:
-        data = await resp.json(content_type=None)
-    except Exception:
-        text = await resp.text()
-        return {"error": {"message": text.strip()}}
-    return data if isinstance(data, dict) else {"error": {"message": str(data)}}
-
-
 def _refresh_error_from_payload(payload: OAuthTokenPayload, status_code: int) -> RefreshError:
-    code = _extract_error_code(payload) or f"http_{status_code}"
-    message = _extract_error_message(payload) or f"Token refresh failed ({status_code})"
+    code = oauth_error_code(payload) or f"http_{status_code}"
+    message = oauth_error_message(payload) or f"Token refresh failed ({status_code})"
     return RefreshError(code, message, classify_refresh_error(code))
 
 
@@ -142,23 +132,3 @@ def _effective_token_refresh_timeout(configured_timeout_seconds: float) -> float
     if override is None:
         return configured_timeout_seconds
     return max(0.001, min(configured_timeout_seconds, override))
-
-
-def _extract_error_code(payload: OAuthTokenPayload) -> str | None:
-    error = payload.error
-    if isinstance(error, dict):
-        code = error.get("code") or error.get("error")
-        return code if isinstance(code, str) else None
-    if isinstance(error, str):
-        return error
-    return payload.error_code or payload.code
-
-
-def _extract_error_message(payload: OAuthTokenPayload) -> str | None:
-    error = payload.error
-    if isinstance(error, dict):
-        message = error.get("message") or error.get("error_description")
-        return message if isinstance(message, str) else None
-    if isinstance(error, str):
-        return payload.error_description or error
-    return payload.message
