@@ -22,7 +22,6 @@ import {
   OauthStartRequestSchema,
   OauthStartResponseSchema,
   OauthStatusResponseSchema,
-  RuntimeConnectAddressResponseSchema,
 } from "@/features/accounts/schemas";
 import type { ApiProviderCreateRequest } from "@/features/accounts/schemas";
 
@@ -167,12 +166,5 @@ export function submitManualOauthCallback(payload: unknown) {
     {
       body: validated,
     },
-  );
-}
-
-export function getRuntimeConnectAddress() {
-  return get(
-    "/api/settings/runtime/connect-address",
-    RuntimeConnectAddressResponseSchema,
   );
 }

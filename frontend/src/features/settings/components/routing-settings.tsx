@@ -86,6 +86,22 @@ export function RoutingSettings({ settings, busy, onSave }: RoutingSettingsProps
             />
           </div>
 
+          <div className="flex items-center justify-between gap-4 p-3">
+            <div>
+              <p className="text-sm font-medium">Route ordinary sessions to starred account</p>
+              <p className="text-xs text-muted-foreground">
+                Override non-KYC routing for compatible ordinary sessions. Existing sessions move on their next
+                request, so the first request after rebinding may be cache-cold.
+              </p>
+            </div>
+            <Switch
+              aria-label="Route ordinary sessions to starred account"
+              checked={settings.starredAccountOverrideEnabled}
+              disabled={busy}
+              onCheckedChange={(checked) => save({ starredAccountOverrideEnabled: checked })}
+            />
+          </div>
+
           <div className="flex items-center justify-between p-3">
             <div>
               <p className="text-sm font-medium">Prefer earlier reset</p>

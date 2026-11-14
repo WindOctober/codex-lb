@@ -30,6 +30,7 @@ describe("useStickySessions", () => {
   it("loads sticky sessions and invalidates on delete/purge", async () => {
     const entries = [
       {
+        tenantId: "tenant:alpha",
         key: "thread_123",
         displayName: "sticky-a@example.com",
         kind: "prompt_cache",
@@ -58,10 +59,13 @@ describe("useStickySessions", () => {
         deletePayload = await request.json();
         const sessions =
           deletePayload && typeof deletePayload === "object" && "sessions" in deletePayload
-            ? ((deletePayload as { sessions?: Array<{ key: string; kind: string }> }).sessions ?? [])
+            ? ((deletePayload as { sessions?: Array<{ tenantId: string; key: string; kind: string }> }).sessions ?? [])
             : [];
         for (const session of sessions) {
-          const index = entries.findIndex((entry) => entry.key === session.key && entry.kind === session.kind);
+          const index = entries.findIndex(
+            (entry) =>
+              entry.tenantId === session.tenantId && entry.key === session.key && entry.kind === session.kind,
+          );
           if (index >= 0) {
             entries.splice(index, 1);
           }
@@ -84,8 +88,12 @@ describe("useStickySessions", () => {
     expect(seenUrl).toContain("offset=0");
     expect(seenUrl).toContain("limit=10");
 
-    await result.current.deleteMutation.mutateAsync([{ key: "thread_123", kind: "prompt_cache" }]);
-    expect(deletePayload).toEqual({ sessions: [{ key: "thread_123", kind: "prompt_cache" }] });
+    await result.current.deleteMutation.mutateAsync([
+      { tenantId: "tenant:alpha", key: "thread_123", kind: "prompt_cache" },
+    ]);
+    expect(deletePayload).toEqual({
+      sessions: [{ tenantId: "tenant:alpha", key: "thread_123", kind: "prompt_cache" }],
+    });
     await waitFor(() => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["sticky-sessions", "list"] });
     });
@@ -151,8 +159,8 @@ describe("useStickySessions", () => {
     const warningSpy = vi.spyOn(toast, "warning").mockImplementation(() => "");
     const deleteSpy = vi.spyOn(stickySessionsApi, "deleteStickySessions").mockResolvedValueOnce({
       deletedCount: 1,
-      deleted: [{ key: "thread_123", kind: "prompt_cache" }],
-      failed: [{ key: "thread_999", kind: "codex_session", reason: "not_found" }],
+      deleted: [{ tenantId: "tenant:alpha", key: "thread_123", kind: "prompt_cache" }],
+      failed: [{ tenantId: "tenant:beta", key: "thread_999", kind: "codex_session", reason: "not_found" }],
     });
 
     const { result } = renderHook(() => useStickySessions(), {
@@ -161,8 +169,8 @@ describe("useStickySessions", () => {
 
     await waitFor(() => expect(result.current.stickySessionsQuery.isSuccess).toBe(true));
     await result.current.deleteMutation.mutateAsync([
-      { key: "thread_123", kind: "prompt_cache" },
-      { key: "thread_999", kind: "codex_session" },
+      { tenantId: "tenant:alpha", key: "thread_123", kind: "prompt_cache" },
+      { tenantId: "tenant:beta", key: "thread_999", kind: "codex_session" },
     ]);
 
     expect(warningSpy).toHaveBeenCalledWith("Deleted 1 sessions. 1 could not be deleted.");
@@ -222,7 +230,9 @@ describe("useStickySessions", () => {
 
     await waitFor(() => expect(result.current.stickySessionsQuery.isSuccess).toBe(true));
     await expect(
-      result.current.deleteMutation.mutateAsync([{ key: "thread_123", kind: "prompt_cache" }]),
+      result.current.deleteMutation.mutateAsync([
+        { tenantId: "tenant:alpha", key: "thread_123", kind: "prompt_cache" },
+      ]),
     ).rejects.toThrow();
     await expect(result.current.deleteFilteredMutation.mutateAsync()).rejects.toThrow();
     await expect(result.current.purgeMutation.mutateAsync(true)).rejects.toThrow();

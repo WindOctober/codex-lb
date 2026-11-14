@@ -27,7 +27,14 @@ import { GroupSelector } from "@/features/api-keys/components/group-selector";
 import { LimitRulesEditor } from "@/features/api-keys/components/limit-rules-editor";
 import { AccountMultiSelect } from "@/features/api-keys/components/account-multi-select";
 import { ModelMultiSelect } from "@/features/api-keys/components/model-multi-select";
-import type { ApiKey, ApiKeyUpdateRequest, LimitRuleCreate, LimitType, ServiceTierType } from "@/features/api-keys/schemas";
+import type {
+  ApiKey,
+  ApiKeyUpdateRequest,
+  CodexRiskRoutingMode,
+  LimitRuleCreate,
+  LimitType,
+  ServiceTierType,
+} from "@/features/api-keys/schemas";
 import { parseDate } from "@/utils/formatters";
 
 import { hasLimitRuleChanges, normalizeLimitRules } from "./limit-rules-utils";
@@ -101,6 +108,9 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
   const [preferredGroups, setPreferredGroups] = useState<string[]>(
     (apiKey.preferredGroups ?? []).map((item) => item.group),
   );
+  const [codexRiskRoutingMode, setCodexRiskRoutingMode] = useState<CodexRiskRoutingMode>(
+    apiKey.codexRiskRoutingMode,
+  );
 
   const handleSubmit = async (values: FormValues) => {
     const normalizedLimits = normalizeLimitRules(limitRules);
@@ -128,6 +138,9 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
     }
     if (hasStringListChange((apiKey.preferredGroups ?? []).map((item) => item.group), preferredGroups)) {
       payload.preferredGroups = preferredGroupPreferences;
+    }
+    if (apiKey.codexRiskRoutingMode !== codexRiskRoutingMode) {
+      payload.codexRiskRoutingMode = codexRiskRoutingMode;
     }
     try {
       await onSubmit(payload);
@@ -189,6 +202,25 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
                 ordered
               />
               <p className="text-xs text-muted-foreground">Order sets priority from highest to lowest.</p>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-sm font-medium">Codex risk routing</div>
+              <Select
+                value={codexRiskRoutingMode}
+                onValueChange={(value) => setCodexRiskRoutingMode(value as CodexRiskRoutingMode)}
+              >
+                <SelectTrigger aria-label="Codex risk routing">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="classify_once">Classify once per session</SelectItem>
+                  <SelectItem value="reactive_non_kyc">Non-KYC until warning</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Reactive mode skips the pre-classifier, stays non-KYC, then requires KYC after an upstream warning.
+              </p>
             </div>
 
             <div className="space-y-1">

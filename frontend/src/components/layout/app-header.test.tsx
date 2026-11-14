@@ -10,6 +10,8 @@ describe("AppHeader", () => {
 
     expect(screen.queryByRole("link", { name: "News" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Scholar" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Reset Odds" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Mail" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Dashboard" })).toBeInTheDocument();
   });
 

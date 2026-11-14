@@ -37,6 +37,8 @@ export const GroupPreferenceSchema = z.object({
 
 export const SERVICE_TIERS = ["default", "priority", "flex"] as const;
 export type ServiceTierType = (typeof SERVICE_TIERS)[number];
+export const CODEX_RISK_ROUTING_MODES = ["classify_once", "reactive_non_kyc"] as const;
+export type CodexRiskRoutingMode = (typeof CODEX_RISK_ROUTING_MODES)[number];
 
 export const ApiKeySchema = z.object({
   id: z.string(),
@@ -53,6 +55,7 @@ export const ApiKeySchema = z.object({
     .nullable()
     .default(null),
   kycOnly: z.boolean().default(false),
+  codexRiskRoutingMode: z.enum(CODEX_RISK_ROUTING_MODES).default("classify_once"),
   allowedGroups: z.array(z.string()).optional(),
   preferredGroups: z.array(GroupPreferenceSchema).optional(),
   expiresAt: z.string().datetime({ offset: true }).nullable(),
@@ -78,6 +81,7 @@ export const ApiKeyCreateRequestSchema = z.object({
     .nullable()
     .optional(),
   kycOnly: z.boolean().optional(),
+  codexRiskRoutingMode: z.enum(CODEX_RISK_ROUTING_MODES).optional(),
   allowedGroups: z.array(z.string()).nullable().optional(),
   preferredGroups: z.array(GroupPreferenceSchema).nullable().optional(),
   weeklyTokenLimit: z.number().int().positive().nullable().optional(),
@@ -102,6 +106,7 @@ export const ApiKeyUpdateRequestSchema = z.object({
     .nullable()
     .optional(),
   kycOnly: z.boolean().optional(),
+  codexRiskRoutingMode: z.enum(CODEX_RISK_ROUTING_MODES).optional(),
   allowedGroups: z.array(z.string()).nullable().optional(),
   preferredGroups: z.array(GroupPreferenceSchema).nullable().optional(),
   weeklyTokenLimit: z.number().int().positive().nullable().optional(),

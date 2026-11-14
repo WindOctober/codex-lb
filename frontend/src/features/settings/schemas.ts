@@ -5,8 +5,14 @@ export const RoutingStrategySchema = z.enum([
   "primary_drain",
   "capacity_weighted",
   "usage_weighted",
+  "least_loaded",
 ]);
-export const UpstreamStreamTransportSchema = z.enum(["default", "auto", "http", "websocket"]);
+export const UpstreamStreamTransportSchema = z.enum([
+  "default",
+  "auto",
+  "http",
+  "websocket",
+]);
 
 export const DashboardSettingsSchema = z.object({
   stickyThreadsEnabled: z.boolean(),
@@ -16,6 +22,7 @@ export const DashboardSettingsSchema = z.object({
   routingStrategy: RoutingStrategySchema,
   openaiCacheAffinityMaxAgeSeconds: z.number().int().positive(),
   kycRoutingEnforcementEnabled: z.boolean().default(true),
+  starredAccountOverrideEnabled: z.boolean().default(false),
   importWithoutOverwrite: z.boolean(),
   totpRequiredOnLogin: z.boolean(),
   totpConfigured: z.boolean(),
@@ -32,6 +39,7 @@ export const SettingsUpdateRequestSchema = z.object({
   routingStrategy: RoutingStrategySchema.optional(),
   openaiCacheAffinityMaxAgeSeconds: z.number().int().positive().optional(),
   kycRoutingEnforcementEnabled: z.boolean().optional(),
+  starredAccountOverrideEnabled: z.boolean().optional(),
   importWithoutOverwrite: z.boolean().optional(),
   totpRequiredOnLogin: z.boolean().optional(),
   apiKeyAuthEnabled: z.boolean().optional(),

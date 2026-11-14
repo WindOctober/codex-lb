@@ -8,6 +8,7 @@ describe("AccountList", () => {
   it("renders items and filters by search", async () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();
+    const onOpenOauth = vi.fn();
 
     render(
       <AccountList
@@ -32,7 +33,7 @@ describe("AccountList", () => {
         selectedAccountId="acc-1"
         onSelect={onSelect}
         onOpenImport={() => {}}
-        onOpenOauth={() => {}}
+        onOpenOauth={onOpenOauth}
         onSetAllFastServiceTier={() => {}}
       />,
     );
@@ -40,6 +41,10 @@ describe("AccountList", () => {
     expect(screen.getByText("primary@example.com")).toBeInTheDocument();
     expect(screen.queryByText("secondary@example.com")).not.toBeInTheDocument();
     expect(screen.getByRole("combobox")).toHaveTextContent("Active");
+    expect(screen.queryByRole("button", { name: /Need help/i })).not.toBeInTheDocument();
+    expect(screen.queryByText("Windows OAuth Help")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "OAuth" }));
+    expect(onOpenOauth).toHaveBeenCalledOnce();
 
     await user.type(screen.getByPlaceholderText("Search accounts..."), "primary");
     expect(screen.getByText("primary@example.com")).toBeInTheDocument();

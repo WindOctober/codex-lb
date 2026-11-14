@@ -43,8 +43,6 @@ from app.modules.accounts import api as accounts_api
 from app.modules.accounts.quality_scheduler import AccountQualityScheduler
 from app.modules.api_keys import api as api_keys_api
 from app.modules.audit import api as audit_api
-from app.modules.codex_reset_forecast import api as codex_reset_forecast_api
-from app.modules.codex_reset_forecast.service import build_codex_reset_forecast_service
 from app.modules.dashboard import api as dashboard_api
 from app.modules.dashboard_auth import api as dashboard_auth_api
 from app.modules.firewall import api as firewall_api
@@ -157,17 +155,14 @@ async def lifespan(app: FastAPI):
     model_scheduler = build_model_refresh_scheduler()
     quality_scheduler = AccountQualityScheduler()
     sticky_session_cleanup_scheduler = build_sticky_session_cleanup_scheduler()
-    codex_reset_forecast_service = build_codex_reset_forecast_service()
     news_service = build_news_service()
     scholar_service = build_scholar_service()
-    app.state.codex_reset_forecast_service = codex_reset_forecast_service
     app.state.news_service = news_service
     app.state.scholar_service = scholar_service
     await usage_scheduler.start()
     await model_scheduler.start()
     await quality_scheduler.start()
     await sticky_session_cleanup_scheduler.start()
-    await codex_reset_forecast_service.start()
     await news_service.start()
     await scholar_service.start()
     if settings.metrics_enabled and PROMETHEUS_AVAILABLE:
@@ -336,7 +331,6 @@ async def lifespan(app: FastAPI):
         await cache_poller.stop()
         await scholar_service.stop()
         await news_service.stop()
-        await codex_reset_forecast_service.stop()
         await sticky_session_cleanup_scheduler.stop()
         await model_scheduler.stop()
         await quality_scheduler.stop()
@@ -422,7 +416,6 @@ def create_app() -> FastAPI:
     app.include_router(firewall_api.router)
     app.include_router(sticky_sessions_api.router)
     app.include_router(api_keys_api.router)
-    app.include_router(codex_reset_forecast_api.router)
     app.include_router(news_api.router)
     app.include_router(scholar_api.router)
     app.include_router(mail_inbox_api.router)

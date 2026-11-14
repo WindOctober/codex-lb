@@ -34,7 +34,10 @@ export function listStickySessions(params: unknown) {
 
 export function deleteStickySession(payload: unknown) {
   const validated = StickySessionIdentifierSchema.parse(payload);
-  return del(`${STICKY_SESSIONS_PATH}/${validated.kind}/${encodeURIComponent(validated.key)}`);
+  const searchParams = new URLSearchParams({ tenantId: validated.tenantId });
+  return del(
+    `${STICKY_SESSIONS_PATH}/${validated.kind}/${encodeURIComponent(validated.key)}?${searchParams.toString()}`,
+  );
 }
 
 export function deleteStickySessions(payload: unknown) {

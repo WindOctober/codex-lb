@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import type { ProcessTreeNode } from "@/features/processes/schemas";
+import type { ProcessActivity } from "@/features/processes/schemas";
 
-const PROCESS_COMPLETION_WATCH_STORAGE_KEY = "codex-lb-process-completion-watch:v1";
+export const PROCESS_COMPLETION_WATCH_STORAGE_KEY = "codex-lb-process-completion-watch:v2";
+export const LEGACY_PROCESS_COMPLETION_WATCH_STORAGE_KEY = "codex-lb-process-completion-watch:v1";
 
-type ProcessLifecycleStatus = ProcessTreeNode["lifecycleStatus"];
+type ActivityLifecycleSnapshot = Pick<ProcessActivity, "activityStatus" | "lifecycleStatus">;
 
-function loadWatchedPids(): Set<number> {
+function loadWatchedActivityIds(): Set<string> {
   if (typeof window === "undefined") {
     return new Set();
   }
@@ -20,24 +21,84 @@ function loadWatchedPids(): Set<number> {
     if (!Array.isArray(parsed)) {
       return new Set();
     }
-    return new Set(parsed.filter((value): value is number => Number.isInteger(value) && value > 0));
+    return new Set(parsed.filter((value): value is string => typeof value === "string" && value.length > 0));
   } catch {
     return new Set();
   }
 }
 
-function saveWatchedPids(pids: Set<number>): void {
+function saveWatchedActivityIds(activityIds: Set<string>): boolean {
   if (typeof window === "undefined") {
-    return;
+    return false;
   }
   try {
     window.localStorage.setItem(
       PROCESS_COMPLETION_WATCH_STORAGE_KEY,
-      JSON.stringify([...pids].sort((left, right) => left - right)),
+      JSON.stringify([...activityIds].sort()),
     );
+    return true;
   } catch {
     // localStorage may be unavailable in private browsing or restricted contexts.
+    return false;
   }
+}
+
+export function migrateLegacyWatchedPids(
+  activities: ProcessActivity[],
+  currentActivityIds: Set<string>,
+): Set<string> {
+  if (typeof window === "undefined") {
+    return currentActivityIds;
+  }
+  let parsed: unknown;
+  try {
+    const raw = window.localStorage.getItem(LEGACY_PROCESS_COMPLETION_WATCH_STORAGE_KEY);
+    if (!raw) {
+      return currentActivityIds;
+    }
+    parsed = JSON.parse(raw);
+  } catch {
+    return currentActivityIds;
+  }
+  if (!Array.isArray(parsed)) {
+    return currentActivityIds;
+  }
+
+  const activityIdByPid = new Map<number, string>();
+  for (const activity of activities) {
+    if (activity.processTree) {
+      activityIdByPid.set(activity.processTree.pid, activity.activityId);
+    }
+  }
+  const next = new Set(currentActivityIds);
+  const unmatchedPids: number[] = [];
+  for (const value of parsed) {
+    if (!Number.isInteger(value)) {
+      continue;
+    }
+    const activityId = activityIdByPid.get(value as number);
+    if (activityId) {
+      next.add(activityId);
+    } else {
+      unmatchedPids.push(value as number);
+    }
+  }
+  if (!saveWatchedActivityIds(next)) {
+    return next;
+  }
+  try {
+    if (unmatchedPids.length > 0) {
+      window.localStorage.setItem(
+        LEGACY_PROCESS_COMPLETION_WATCH_STORAGE_KEY,
+        JSON.stringify([...new Set(unmatchedPids)].sort((left, right) => left - right)),
+      );
+    } else {
+      window.localStorage.removeItem(LEGACY_PROCESS_COMPLETION_WATCH_STORAGE_KEY);
+    }
+  } catch {
+    // Keep the in-memory migration when storage is unavailable.
+  }
+  return next;
 }
 
 function browserNotificationsSupported(): boolean {
@@ -64,13 +125,13 @@ export async function requestProcessCompletionNotificationPermission(): Promise<
   return true;
 }
 
-export function showProcessCompletionNotification(tree: ProcessTreeNode, title: string): void {
-  const body = `${title} (PID ${tree.pid})`;
+export function showProcessCompletionNotification(activity: ProcessActivity): void {
+  const body = activity.displayLabel;
   if (browserNotificationsSupported() && Notification.permission === "granted") {
     try {
-      const notification = new Notification("Process completed", {
+      const notification = new Notification("Codex activity completed", {
         body,
-        tag: `codex-lb-process-${tree.pid}`,
+        tag: `codex-lb-activity-${activity.activityId}`,
       });
       notification.onclick = () => {
         window.focus();
@@ -80,100 +141,135 @@ export function showProcessCompletionNotification(tree: ProcessTreeNode, title: 
       // Keep the in-app fallback below.
     }
   }
-  toast.success(`Process completed: ${title}`);
+  toast.success(`Activity completed: ${activity.displayLabel}`);
 }
 
-export function detectCompletedWatchedTrees(
-  trees: ProcessTreeNode[],
-  previousLifecycleByPid: Map<number, ProcessLifecycleStatus>,
-  watchedPids: Set<number>,
-): { completedTrees: ProcessTreeNode[]; nextLifecycleByPid: Map<number, ProcessLifecycleStatus> } {
-  const nextLifecycleByPid = new Map<number, ProcessLifecycleStatus>();
-  const completedTrees: ProcessTreeNode[] = [];
+function activityCompleted(
+  previous: ActivityLifecycleSnapshot | undefined,
+  current: ProcessActivity,
+): boolean {
+  if (!previous) {
+    return false;
+  }
+  if (previous.lifecycleStatus === "running" && current.lifecycleStatus === "ended") {
+    return true;
+  }
+  return previous.activityStatus === "inference_active" && current.activityStatus === "recently_seen";
+}
 
-  for (const tree of trees) {
-    nextLifecycleByPid.set(tree.pid, tree.lifecycleStatus);
+export function detectCompletedWatchedActivities(
+  activities: ProcessActivity[],
+  previousLifecycleById: Map<string, ActivityLifecycleSnapshot>,
+  watchedActivityIds: Set<string>,
+): {
+  completedActivities: ProcessActivity[];
+  nextLifecycleById: Map<string, ActivityLifecycleSnapshot>;
+} {
+  const nextLifecycleById = new Map<string, ActivityLifecycleSnapshot>();
+  const completedActivities: ProcessActivity[] = [];
+
+  for (const activity of activities) {
+    const snapshot: ActivityLifecycleSnapshot = {
+      activityStatus: activity.activityStatus,
+      lifecycleStatus: activity.lifecycleStatus,
+    };
+    nextLifecycleById.set(activity.activityId, snapshot);
     if (
-      watchedPids.has(tree.pid)
-      && previousLifecycleByPid.get(tree.pid) === "running"
-      && tree.lifecycleStatus === "ended"
+      watchedActivityIds.has(activity.activityId)
+      && activityCompleted(previousLifecycleById.get(activity.activityId), activity)
     ) {
-      completedTrees.push(tree);
+      completedActivities.push(activity);
     }
   }
 
-  return { completedTrees, nextLifecycleByPid };
+  return { completedActivities, nextLifecycleById };
 }
 
-export function useProcessCompletionWatch(
-  trees: ProcessTreeNode[],
-  getTreeTitle: (tree: ProcessTreeNode) => string,
-) {
-  const [watchedPids, setWatchedPids] = useState<Set<number>>(() => loadWatchedPids());
-  const watchedPidsRef = useRef(watchedPids);
-  const previousLifecycleByPidRef = useRef<Map<number, ProcessLifecycleStatus>>(new Map());
+export function canWatchProcessActivity(activity: ProcessActivity): boolean {
+  if (activity.lifecycleStatus === "ended") {
+    return false;
+  }
+  return activity.activityKind === "process_tree" || activity.activityStatus === "inference_active";
+}
+
+export function useProcessCompletionWatch(activities: ProcessActivity[]) {
+  const [watchedActivityIds, setWatchedActivityIds] = useState<Set<string>>(() => loadWatchedActivityIds());
+  const watchedActivityIdsRef = useRef(watchedActivityIds);
+  const previousLifecycleByIdRef = useRef<Map<string, ActivityLifecycleSnapshot>>(new Map());
 
   useEffect(() => {
-    watchedPidsRef.current = watchedPids;
-    saveWatchedPids(watchedPids);
-  }, [watchedPids]);
+    watchedActivityIdsRef.current = watchedActivityIds;
+    saveWatchedActivityIds(watchedActivityIds);
+  }, [watchedActivityIds]);
 
   useEffect(() => {
-    const previousLifecycleByPid = previousLifecycleByPidRef.current;
-    const { completedTrees, nextLifecycleByPid } = detectCompletedWatchedTrees(
-      trees,
-      previousLifecycleByPid,
-      watchedPidsRef.current,
+    if (activities.length === 0) {
+      return;
+    }
+    const migrated = migrateLegacyWatchedPids(activities, watchedActivityIdsRef.current);
+    if (migrated.size !== watchedActivityIdsRef.current.size) {
+      setWatchedActivityIds(migrated);
+    }
+  }, [activities]);
+
+  useEffect(() => {
+    const { completedActivities, nextLifecycleById } = detectCompletedWatchedActivities(
+      activities,
+      previousLifecycleByIdRef.current,
+      watchedActivityIdsRef.current,
     );
-    previousLifecycleByPidRef.current = nextLifecycleByPid;
-    if (completedTrees.length === 0) {
+    previousLifecycleByIdRef.current = nextLifecycleById;
+    if (completedActivities.length === 0) {
       return;
     }
 
-    queueMicrotask(() => setWatchedPids((current) => {
+    queueMicrotask(() => setWatchedActivityIds((current) => {
       const next = new Set(current);
-      for (const tree of completedTrees) {
-        next.delete(tree.pid);
+      for (const activity of completedActivities) {
+        next.delete(activity.activityId);
       }
       return next;
     }));
 
-    for (const tree of completedTrees) {
-      showProcessCompletionNotification(tree, getTreeTitle(tree));
+    for (const activity of completedActivities) {
+      showProcessCompletionNotification(activity);
     }
-  }, [getTreeTitle, trees]);
+  }, [activities]);
 
-  const toggleWatch = useCallback(async (tree: ProcessTreeNode) => {
-    if (watchedPidsRef.current.has(tree.pid)) {
-      setWatchedPids((current) => {
+  const toggleWatch = useCallback(async (activity: ProcessActivity) => {
+    if (watchedActivityIdsRef.current.has(activity.activityId)) {
+      setWatchedActivityIds((current) => {
         const next = new Set(current);
-        next.delete(tree.pid);
+        next.delete(activity.activityId);
         return next;
       });
-      toast.success("Process watch removed");
+      toast.success("Activity watch removed");
       return;
     }
-    if (tree.lifecycleStatus === "ended") {
-      toast.warning("Ended processes cannot be watched");
+    if (!canWatchProcessActivity(activity)) {
+      toast.warning("No active work is available to watch");
       return;
     }
     const allowed = await requestProcessCompletionNotificationPermission();
     if (!allowed) {
       return;
     }
-    setWatchedPids((current) => {
+    setWatchedActivityIds((current) => {
       const next = new Set(current);
-      next.add(tree.pid);
+      next.add(activity.activityId);
       return next;
     });
-    toast.success(`Watching process: ${getTreeTitle(tree)}`);
-  }, [getTreeTitle]);
+    toast.success(`Watching activity: ${activity.displayLabel}`);
+  }, []);
 
-  const isWatched = useCallback((pid: number) => watchedPids.has(pid), [watchedPids]);
+  const isWatched = useCallback(
+    (activityId: string) => watchedActivityIds.has(activityId),
+    [watchedActivityIds],
+  );
 
   return {
     isWatched,
     toggleWatch,
-    watchedCount: watchedPids.size,
+    watchedCount: watchedActivityIds.size,
   };
 }

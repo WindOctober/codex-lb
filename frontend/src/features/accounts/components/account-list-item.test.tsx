@@ -5,6 +5,56 @@ import { AccountListItem } from "@/features/accounts/components/account-list-ite
 import { createAccountSummary } from "@/test/mocks/factories";
 
 describe("AccountListItem", () => {
+  it.each([false, true])(
+    "shows Pro Max gold styling with KYC=%s",
+    (kycEnabled) => {
+      render(
+        <AccountListItem
+          account={createAccountSummary({
+            planType: " ProMax ",
+            kycEnabled,
+            groups: ["pro"],
+          })}
+          selected
+          onSelect={vi.fn()}
+        />,
+      );
+      expect(
+        screen.getByText(kycEnabled ? "Pro Max + KYC" : "Pro Max"),
+      ).toHaveClass("text-amber-900");
+      expect(screen.getByText("Pro family · Max tier")).toBeInTheDocument();
+      expect(screen.queryByText("Free")).not.toBeInTheDocument();
+      expect(screen.getByRole("button")).toHaveClass("ring-amber-500/45");
+    },
+  );
+
+  it.each(["business", "enterprise", "future_plan"])(
+    "does not label %s as Free",
+    (planType) => {
+      render(
+        <AccountListItem
+          account={createAccountSummary({ planType })}
+          selected={false}
+          onSelect={vi.fn()}
+        />,
+      );
+      expect(screen.queryByText("Free")).not.toBeInTheDocument();
+      expect(screen.getByText("Account plan")).toBeInTheDocument();
+    },
+  );
+
+  it("keeps ordinary Pro distinct", () => {
+    render(
+      <AccountListItem
+        account={createAccountSummary({ planType: "pro" })}
+        selected={false}
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Pro")).toBeInTheDocument();
+    expect(screen.queryByText("Pro Max")).not.toBeInTheDocument();
+  });
+
   it("renders neutral quota track when secondary remaining percent is unknown", () => {
     const account = createAccountSummary({
       usage: {
@@ -42,14 +92,12 @@ describe("AccountListItem", () => {
     });
 
     render(
-      <AccountListItem
-        account={account}
-        selected={false}
-        onSelect={vi.fn()}
-      />,
+      <AccountListItem account={account} selected={false} onSelect={vi.fn()} />,
     );
 
-    expect(screen.getByLabelText("Starred routing priority")).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Starred routing priority"),
+    ).toBeInTheDocument();
   });
 
   it("hides starred routing priority when the account is not starred", () => {
@@ -58,11 +106,7 @@ describe("AccountListItem", () => {
     });
 
     render(
-      <AccountListItem
-        account={account}
-        selected={false}
-        onSelect={vi.fn()}
-      />,
+      <AccountListItem account={account} selected={false} onSelect={vi.fn()} />,
     );
 
     expect(

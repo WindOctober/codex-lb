@@ -13,6 +13,7 @@ const BASE_SETTINGS: DashboardSettings = {
   routingStrategy: "usage_weighted",
   openaiCacheAffinityMaxAgeSeconds: 300,
   kycRoutingEnforcementEnabled: true,
+  starredAccountOverrideEnabled: false,
   importWithoutOverwrite: false,
   totpRequiredOnLogin: false,
   totpConfigured: false,
@@ -42,6 +43,7 @@ describe("RoutingSettings", () => {
       routingStrategy: "usage_weighted",
       openaiCacheAffinityMaxAgeSeconds: 180,
       kycRoutingEnforcementEnabled: true,
+      starredAccountOverrideEnabled: false,
       importWithoutOverwrite: false,
       totpRequiredOnLogin: false,
       apiKeyAuthEnabled: true,
@@ -66,6 +68,7 @@ describe("RoutingSettings", () => {
       routingStrategy: "usage_weighted",
       openaiCacheAffinityMaxAgeSeconds: 240,
       kycRoutingEnforcementEnabled: true,
+      starredAccountOverrideEnabled: false,
       importWithoutOverwrite: false,
       totpRequiredOnLogin: false,
       apiKeyAuthEnabled: true,
@@ -95,6 +98,7 @@ describe("RoutingSettings", () => {
       routingStrategy: "usage_weighted",
       openaiCacheAffinityMaxAgeSeconds: 300,
       kycRoutingEnforcementEnabled: true,
+      starredAccountOverrideEnabled: false,
       importWithoutOverwrite: false,
       totpRequiredOnLogin: false,
       apiKeyAuthEnabled: true,
@@ -106,5 +110,18 @@ describe("RoutingSettings", () => {
 
     expect(screen.getByText("Upstream stream transport")).toBeInTheDocument();
     expect(screen.getByText("Server default")).toBeInTheDocument();
+  });
+
+  it("enables the starred ordinary-session override with a cache warning", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<RoutingSettings settings={BASE_SETTINGS} busy={false} onSave={onSave} />);
+
+    expect(screen.getByText(/first request after rebinding may be cache-cold/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("switch", { name: "Route ordinary sessions to starred account" }));
+
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ starredAccountOverrideEnabled: true }),
+    );
   });
 });

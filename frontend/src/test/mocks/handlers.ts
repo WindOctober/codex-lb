@@ -2,6 +2,8 @@ import { HttpResponse, http } from "msw";
 import { z } from "zod";
 
 import { LIMIT_TYPES, LIMIT_WINDOWS } from "@/features/api-keys/schemas";
+import type { AuthSession } from "@/features/auth/schemas";
+import type { RequestLog } from "@/features/dashboard/schemas";
 import {
   type AccountSummary,
   type ApiKey,
@@ -12,7 +14,6 @@ import {
   createApiKeyTrends,
   createApiKeyUsage7Day,
   createBridgeRuntime,
-  createCodexResetForecast,
   createDashboardAuthSession,
   createDashboardOverview,
   createDashboardSettings,
@@ -24,9 +25,7 @@ import {
   createOauthStatusResponse,
   createRequestLogFilterOptions,
   createRequestLogsResponse,
-  type DashboardAuthSession,
   type DashboardSettings,
-  type RequestLogEntry,
 } from "@/test/mocks/factories";
 
 const MODEL_OPTION_DELIMITER = ":::";
@@ -87,9 +86,11 @@ const SettingsPayloadSchema = z
         "primary_drain",
         "usage_weighted",
         "capacity_weighted",
+        "least_loaded",
       ])
       .optional(),
     openaiCacheAffinityMaxAgeSeconds: z.number().int().positive().optional(),
+    starredAccountOverrideEnabled: z.boolean().optional(),
     importWithoutOverwrite: z.boolean().optional(),
     totpRequiredOnLogin: z.boolean().optional(),
     totpConfigured: z.boolean().optional(),
@@ -105,33 +106,12 @@ const AccountUpdatePayloadSchema = z
     kycEnabled: z.boolean().optional(),
     fastServiceTierEnabled: z.boolean().optional(),
     primaryDrainPriorityEnabled: z.boolean().optional(),
-    subscriptionRenewsAt: z.string().datetime({ offset: true }).nullable().optional(),
+    subscriptionRenewsAt: z
+      .string()
+      .datetime({ offset: true })
+      .nullable()
+      .optional(),
     groups: z.array(z.string()).optional(),
-  })
-  .passthrough();
-
-const MailAccountCreatePayloadSchema = z
-  .object({
-    provider: z.enum(["gmail", "outlook", "imap"]),
-    address: z.string(),
-    displayName: z.string().nullable().optional(),
-    imapHost: z.string().nullable().optional(),
-    imapPort: z.number().nullable().optional(),
-    imapUsername: z.string().nullable().optional(),
-  })
-  .passthrough();
-
-const MailFocusRuleCreatePayloadSchema = z
-  .object({
-    kind: z.enum(["sender_email", "sender_domain", "keyword"]),
-    value: z.string(),
-    label: z.string().nullable().optional(),
-  })
-  .passthrough();
-
-const MailFocusRuleUpdatePayloadSchema = z
-  .object({
-    enabled: z.boolean().optional(),
   })
   .passthrough();
 
@@ -153,8 +133,8 @@ async function parseJsonBody<T>(
 type MockState = {
   accounts: AccountSummary[];
   resetCredits: Record<string, number>;
-  requestLogs: RequestLogEntry[];
-  authSession: DashboardAuthSession;
+  requestLogs: RequestLog[];
+  authSession: AuthSession;
   settings: DashboardSettings;
   apiKeys: ApiKey[];
   firewallEntries: Array<{ ipAddress: string; createdAt: string }>;
@@ -167,55 +147,6 @@ type MockState = {
     expiresAt: string | null;
     isStale: boolean;
   }>;
-  mailAccounts: MockMailAccount[];
-  mailMessages: MockMailMessage[];
-  mailFocusRules: MockMailFocusRule[];
-};
-
-type MockMailAccount = {
-  id: string;
-  provider: "gmail" | "outlook" | "imap";
-  address: string;
-  displayName: string | null;
-  enabled: boolean;
-  syncStatus: "never_synced" | "synced" | "error" | "disabled";
-  lastSyncAt: string | null;
-  lastSyncError: string | null;
-  imapHost: string | null;
-  imapPort: number | null;
-  imapUsername: string | null;
-  createdAt: string;
-  updatedAt: string;
-};
-
-type MockMailMessage = {
-  id: string;
-  accountId: string;
-  accountAddress: string;
-  accountProvider: "gmail" | "outlook" | "imap";
-  providerMessageId: string;
-  threadId: string | null;
-  senderEmail: string;
-  senderName: string | null;
-  recipients: string[];
-  subject: string;
-  snippet: string;
-  receivedAt: string;
-  unread: boolean;
-  starred: boolean;
-  hasAttachments: boolean;
-  focused: boolean;
-  focusLabel: string | null;
-};
-
-type MockMailFocusRule = {
-  id: string;
-  kind: "sender_email" | "sender_domain" | "keyword";
-  value: string;
-  label: string | null;
-  enabled: boolean;
-  createdAt: string;
-  updatedAt: string;
 };
 
 function createInitialState(): MockState {
@@ -231,89 +162,6 @@ function createInitialState(): MockState {
     apiKeys: createDefaultApiKeys(),
     firewallEntries: [],
     stickySessions: [],
-    mailAccounts: [
-      {
-        id: "mail_gmail",
-        provider: "gmail",
-        address: "betsun2908@gmail.com",
-        displayName: "Gmail",
-        enabled: true,
-        syncStatus: "synced",
-        lastSyncAt: "2026-06-19T08:00:00Z",
-        lastSyncError: null,
-        imapHost: null,
-        imapPort: null,
-        imapUsername: null,
-        createdAt: "2026-06-19T07:00:00Z",
-        updatedAt: "2026-06-19T08:00:00Z",
-      },
-      {
-        id: "mail_163",
-        provider: "imap",
-        address: "betsun2908@163.com",
-        displayName: "163",
-        enabled: true,
-        syncStatus: "never_synced",
-        lastSyncAt: null,
-        lastSyncError: null,
-        imapHost: "imap.163.com",
-        imapPort: 993,
-        imapUsername: "betsun2908@163.com",
-        createdAt: "2026-06-19T07:05:00Z",
-        updatedAt: "2026-06-19T07:05:00Z",
-      },
-    ],
-    mailFocusRules: [
-      {
-        id: "rule_openai",
-        kind: "sender_domain",
-        value: "openai.com",
-        label: "OpenAI",
-        enabled: true,
-        createdAt: "2026-06-19T07:10:00Z",
-        updatedAt: "2026-06-19T07:10:00Z",
-      },
-    ],
-    mailMessages: [
-      {
-        id: "mail_msg_openai",
-        accountId: "mail_gmail",
-        accountAddress: "betsun2908@gmail.com",
-        accountProvider: "gmail",
-        providerMessageId: "provider_openai_1",
-        threadId: "thread_openai",
-        senderEmail: "support@openai.com",
-        senderName: "OpenAI Support",
-        recipients: ["betsun2908@gmail.com"],
-        subject: "Case update",
-        snippet: "We have an update on your support case.",
-        receivedAt: "2026-06-19T08:00:00Z",
-        unread: true,
-        starred: false,
-        hasAttachments: false,
-        focused: true,
-        focusLabel: "OpenAI",
-      },
-      {
-        id: "mail_msg_digest",
-        accountId: "mail_163",
-        accountAddress: "betsun2908@163.com",
-        accountProvider: "imap",
-        providerMessageId: "provider_digest_1",
-        threadId: null,
-        senderEmail: "newsletter@example.net",
-        senderName: "Newsletter",
-        recipients: ["betsun2908@163.com"],
-        subject: "Weekly digest",
-        snippet: "A normal newsletter message.",
-        receivedAt: "2026-06-19T07:40:00Z",
-        unread: false,
-        starred: false,
-        hasAttachments: false,
-        focused: false,
-        focusLabel: null,
-      },
-    ],
   };
 }
 
@@ -334,7 +182,7 @@ function parseDateValue(value: string | null): number | null {
 function filterRequestLogs(
   url: URL,
   options?: { includeStatuses?: boolean },
-): RequestLogEntry[] {
+): RequestLog[] {
   const includeStatuses = options?.includeStatuses ?? true;
   const accountIds = new Set(url.searchParams.getAll("accountId"));
   const statuses = new Set(
@@ -414,7 +262,7 @@ function filterRequestLogs(
   });
 }
 
-function requestLogOptionsFromEntries(entries: RequestLogEntry[]) {
+function requestLogOptionsFromEntries(entries: RequestLog[]) {
   const accountIds = [
     ...new Set(
       entries
@@ -461,58 +309,6 @@ function findApiKey(keyId: string): ApiKey | undefined {
   return state.apiKeys.find((item) => item.id === keyId);
 }
 
-function focusMatch(
-  message: MockMailMessage,
-  rule: MockMailFocusRule,
-): boolean {
-  const value = rule.value.trim().toLowerCase();
-  if (!rule.enabled || value.length === 0) {
-    return false;
-  }
-  if (rule.kind === "sender_email") {
-    return message.senderEmail.toLowerCase() === value;
-  }
-  if (rule.kind === "sender_domain") {
-    const domain = message.senderEmail.split("@").at(-1)?.toLowerCase() ?? "";
-    return domain === value;
-  }
-  return `${message.subject} ${message.snippet}`.toLowerCase().includes(value);
-}
-
-function applyMailFocus(message: MockMailMessage): MockMailMessage {
-  const match = state.mailFocusRules.find((rule) => focusMatch(message, rule));
-  return {
-    ...message,
-    focused: Boolean(match),
-    focusLabel: match?.label ?? match?.value ?? null,
-  };
-}
-
-function recomputeMailFocus(): void {
-  state.mailMessages = state.mailMessages.map((message) =>
-    applyMailFocus(message),
-  );
-}
-
-function filterMailMessages(url: URL): MockMailMessage[] {
-  const accountId = url.searchParams.get("accountId");
-  const focused = url.searchParams.get("focused");
-  const unread = url.searchParams.get("unread");
-  const limitRaw = Number(url.searchParams.get("limit") ?? 100);
-  const limit =
-    Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 100;
-  return state.mailMessages
-    .filter((message) => !accountId || message.accountId === accountId)
-    .filter((message) => focused !== "true" || message.focused)
-    .filter((message) => unread !== "true" || message.unread)
-    .sort(
-      (left, right) =>
-        new Date(right.receivedAt).getTime() -
-        new Date(left.receivedAt).getTime(),
-    )
-    .slice(0, limit);
-}
-
 export const handlers = [
   http.get("/health", () => {
     return HttpResponse.json({ status: "ok" });
@@ -528,133 +324,6 @@ export const handlers = [
 
   http.get("/api/dashboard/bridge-runtime", () => {
     return HttpResponse.json(createBridgeRuntime());
-  }),
-
-  http.get("/api/codex-reset/forecast", () => {
-    return HttpResponse.json(createCodexResetForecast());
-  }),
-
-  http.get("/api/mail/accounts", () => {
-    return HttpResponse.json({ accounts: state.mailAccounts });
-  }),
-
-  http.post("/api/mail/accounts", async ({ request }) => {
-    const payload = await parseJsonBody(request, MailAccountCreatePayloadSchema);
-    if (!payload) {
-      return HttpResponse.json(
-        { error: { code: "invalid_mail_account", message: "Invalid mailbox" } },
-        { status: 400 },
-      );
-    }
-    const now = new Date().toISOString();
-    const sequence = state.mailAccounts.length + 1;
-    const created: MockMailAccount = {
-      id: `mail_${sequence}`,
-      provider: payload.provider,
-      address: payload.address,
-      displayName: payload.displayName ?? null,
-      enabled: true,
-      syncStatus: "never_synced",
-      lastSyncAt: null,
-      lastSyncError: null,
-      imapHost: payload.provider === "imap" ? payload.imapHost ?? null : null,
-      imapPort: payload.provider === "imap" ? payload.imapPort ?? null : null,
-      imapUsername:
-        payload.provider === "imap" ? payload.imapUsername ?? null : null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    state.mailAccounts = [...state.mailAccounts, created];
-    return HttpResponse.json(created);
-  }),
-
-  http.post("/api/mail/accounts/:accountId/sync", ({ params }) => {
-    const accountId = String(params.accountId);
-    const account = state.mailAccounts.find((item) => item.id === accountId);
-    if (!account) {
-      return HttpResponse.json(
-        {
-          error: {
-            code: "mail_account_not_found",
-            message: "Mail account not found",
-          },
-        },
-        { status: 404 },
-      );
-    }
-    const updated: MockMailAccount = {
-      ...account,
-      syncStatus: "synced",
-      lastSyncAt: new Date().toISOString(),
-      lastSyncError: null,
-      updatedAt: new Date().toISOString(),
-    };
-    state.mailAccounts = state.mailAccounts.map((item) =>
-      item.id === accountId ? updated : item,
-    );
-    recomputeMailFocus();
-    return HttpResponse.json({ account: updated, importedCount: 0 });
-  }),
-
-  http.get("/api/mail/messages", ({ request }) => {
-    return HttpResponse.json({
-      messages: filterMailMessages(new URL(request.url)),
-    });
-  }),
-
-  http.get("/api/mail/focus-rules", () => {
-    return HttpResponse.json({ rules: state.mailFocusRules });
-  }),
-
-  http.post("/api/mail/focus-rules", async ({ request }) => {
-    const payload = await parseJsonBody(
-      request,
-      MailFocusRuleCreatePayloadSchema,
-    );
-    if (!payload) {
-      return HttpResponse.json(
-        { error: { code: "invalid_focus_rule", message: "Invalid focus rule" } },
-        { status: 400 },
-      );
-    }
-    const now = new Date().toISOString();
-    const created: MockMailFocusRule = {
-      id: `rule_${state.mailFocusRules.length + 1}`,
-      kind: payload.kind,
-      value: payload.value,
-      label: payload.label ?? null,
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    state.mailFocusRules = [...state.mailFocusRules, created];
-    recomputeMailFocus();
-    return HttpResponse.json(created);
-  }),
-
-  http.patch("/api/mail/focus-rules/:ruleId", async ({ params, request }) => {
-    const ruleId = String(params.ruleId);
-    const existing = state.mailFocusRules.find((rule) => rule.id === ruleId);
-    if (!existing) {
-      return HttpResponse.json(
-        { error: { code: "focus_rule_not_found", message: "Rule not found" } },
-        { status: 404 },
-      );
-    }
-    const payload = await parseJsonBody(
-      request,
-      MailFocusRuleUpdatePayloadSchema,
-    );
-    const updated: MockMailFocusRule = {
-      ...existing,
-      ...(payload?.enabled !== undefined ? { enabled: payload.enabled } : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    state.mailFocusRules = state.mailFocusRules.map((rule) =>
-      rule.id === ruleId ? updated : rule,
-    );
-    recomputeMailFocus();
-    return HttpResponse.json(updated);
   }),
 
   http.get("/api/request-logs", ({ request }) => {

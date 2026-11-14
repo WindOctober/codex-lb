@@ -20,10 +20,8 @@ const NAV_ITEMS: readonly NavItem[] = [
   { to: "/news", label: "News", feature: "news" },
   { to: "/scholar", label: "Scholar", feature: "scholar" },
   { to: "/dashboard", label: "Dashboard" },
-  { to: "/reset-odds", label: "Reset Odds" },
   { to: "/processes", label: "Processes" },
   { to: "/accounts", label: "Accounts" },
-  { to: "/mail", label: "Mail" },
   { to: "/settings", label: "Settings" },
 ] as const;
 

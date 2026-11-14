@@ -70,7 +70,34 @@ export const AccountAvailabilityBreakdownSchema = z.object({
   deactivated: z.number().int().nonnegative(),
 });
 
+export const QualityObservationSchema = z.object({
+  checkedAt: z.string().datetime({ offset: true }),
+  candyAnswer: z.union([z.literal(21), z.literal(29)]).nullable(),
+  fingerprint: z.object({
+    model: z.string().nullable(),
+    confidence: z.number().min(0).max(1).nullable(),
+    validSamples: z.number().int().min(0).max(3),
+  }).nullable(),
+  error: z.string().nullable(),
+  action: z.enum(["paused", "activated"]).nullable(),
+});
+
+export const AccountQualitySchema = z.object({
+  enabled: z.boolean(),
+  eligible: z.boolean(),
+  label: z.enum(["unknown", "smart", "suspect", "degraded", "recovering"]),
+  nextCheckAt: z.string().datetime({ offset: true }).nullable(),
+  checking: z.boolean(),
+  last: QualityObservationSchema.nullable(),
+  recoveryStartedAt: z.string().datetime({ offset: true }).nullable(),
+  recoveryPasses: z.number().int().min(0).max(3),
+  history: z.array(QualityObservationSchema),
+});
+
+export type AccountQuality = z.infer<typeof AccountQualitySchema>;
+
 export const AccountSummarySchema = z.object({
+  quality: AccountQualitySchema.nullable().optional(),
   accountId: z.string(),
   email: z.string(),
   displayName: z.string(),
@@ -232,10 +259,6 @@ export const ManualOauthCallbackResponseSchema = z.object({
   errorMessage: z.string().nullable(),
 });
 
-export const RuntimeConnectAddressResponseSchema = z.object({
-  connectAddress: z.string(),
-});
-
 export const OAuthStateSchema = z.object({
   status: z.enum(["idle", "starting", "pending", "success", "error"]),
   method: z.enum(["browser", "device"]).nullable(),
@@ -292,9 +315,6 @@ export type OauthStartResponse = z.infer<typeof OauthStartResponseSchema>;
 export type OauthStatusResponse = z.infer<typeof OauthStatusResponseSchema>;
 export type ManualOauthCallbackResponse = z.infer<
   typeof ManualOauthCallbackResponseSchema
->;
-export type RuntimeConnectAddressResponse = z.infer<
-  typeof RuntimeConnectAddressResponseSchema
 >;
 export type OAuthState = z.infer<typeof OAuthStateSchema>;
 export type ImportState = z.infer<typeof ImportStateSchema>;

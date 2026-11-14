@@ -24,6 +24,7 @@ export const ROUTING_LABELS = {
   primary_drain: "primary drain",
   usage_weighted: "usage weighted",
   capacity_weighted: "capacity weighted",
+  least_loaded: "least loaded",
   sticky: "sticky",
 } as const;
 

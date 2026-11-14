@@ -1,8 +1,11 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AccountUsagePanel } from "@/features/accounts/components/account-usage-panel";
-import { createAccountSummary, createAccountTrends } from "@/test/mocks/factories";
+import {
+  createAccountSummary,
+  createAccountTrends,
+} from "@/test/mocks/factories";
 
 describe("AccountUsagePanel", () => {
   beforeEach(() => {
@@ -47,7 +50,7 @@ describe("AccountUsagePanel", () => {
     expect(screen.getByText("Weekly remaining")).toBeInTheDocument();
   });
 
-  it("renders mapped label for the known gated additional quota limit", () => {
+  it("removes the Additional Quotas card without mutating quota data", () => {
     const account = createAccountSummary({
       additionalQuotas: [
         {
@@ -55,7 +58,9 @@ describe("AccountUsagePanel", () => {
           meteredFeature: "codex_bengalfox",
           primaryWindow: {
             usedPercent: 35,
-            resetAt: Math.floor(new Date("2026-01-07T13:00:00.000Z").getTime() / 1000),
+            resetAt: Math.floor(
+              new Date("2026-01-07T13:00:00.000Z").getTime() / 1000,
+            ),
             windowMinutes: 300,
           },
           secondaryWindow: null,
@@ -65,13 +70,15 @@ describe("AccountUsagePanel", () => {
 
     render(<AccountUsagePanel account={account} trends={null} />);
 
-    expect(screen.getByText("Additional Quotas")).toBeInTheDocument();
-    expect(screen.getByText("GPT-5.3-Codex-Spark")).toBeInTheDocument();
-    expect(screen.getByText(/35% used/)).toBeInTheDocument();
-    expect(screen.getByText("Resets in 6d 13h")).toBeInTheDocument();
+    expect(screen.queryByText("Additional Quotas")).not.toBeInTheDocument();
+    expect(screen.queryByText(/35% used/)).not.toBeInTheDocument();
+    expect(account.additionalQuotas[0].primaryWindow?.usedPercent).toBe(35);
+    expect(
+      screen.getByRole("region", { name: "账号质量监测" }),
+    ).toBeInTheDocument();
   });
 
-  it("replaces the known gated quota row with quota timeline when available", () => {
+  it("defaults to monitoring and switches to quota timeline on demand", () => {
     const account = createAccountSummary({
       additionalQuotas: [
         {
@@ -79,7 +86,9 @@ describe("AccountUsagePanel", () => {
           meteredFeature: "codex_bengalfox",
           primaryWindow: {
             usedPercent: 35,
-            resetAt: Math.floor(new Date("2026-01-07T13:00:00.000Z").getTime() / 1000),
+            resetAt: Math.floor(
+              new Date("2026-01-07T13:00:00.000Z").getTime() / 1000,
+            ),
             windowMinutes: 300,
           },
           secondaryWindow: null,
@@ -87,9 +96,31 @@ describe("AccountUsagePanel", () => {
       ],
     });
 
-    render(<AccountUsagePanel account={account} trends={createAccountTrends(account.accountId)} />);
+    render(
+      <AccountUsagePanel
+        account={account}
+        trends={createAccountTrends(account.accountId)}
+      />,
+    );
 
-    expect(screen.getByText("Quota timeline")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "质量监测" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(
+      screen.queryByRole("heading", { name: "Quota timeline" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Quota timeline" }));
+    expect(
+      screen.getByRole("heading", { name: "Quota timeline" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "账号质量监测" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "质量监测" }));
+    expect(
+      screen.getByRole("region", { name: "账号质量监测" }),
+    ).toBeInTheDocument();
     expect(screen.queryByText("GPT-5.3-Codex-Spark")).not.toBeInTheDocument();
   });
 

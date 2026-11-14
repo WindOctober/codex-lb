@@ -74,6 +74,16 @@ describe("SettingsUpdateRequestSchema", () => {
     expect(parsed.openaiCacheAffinityMaxAgeSeconds).toBeUndefined();
   });
 
+  it("accepts least-loaded routing", () => {
+    const parsed = SettingsUpdateRequestSchema.parse({
+      stickyThreadsEnabled: false,
+      preferEarlierResetAccounts: false,
+      routingStrategy: "least_loaded",
+    });
+
+    expect(parsed.routingStrategy).toBe("least_loaded");
+  });
+
   it("rejects invalid types", () => {
     const result = SettingsUpdateRequestSchema.safeParse({
       stickyThreadsEnabled: "yes",

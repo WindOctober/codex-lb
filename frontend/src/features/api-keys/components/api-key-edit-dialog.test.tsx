@@ -247,6 +247,34 @@ describe("ApiKeyEditDialog", () => {
     expect(payload.name).toBe("Renamed key");
     expect(payload.assignedAccountIds).toEqual([]);
   });
+
+  it("submits a changed Codex risk-routing mode", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
+    });
+
+    renderWithProviders(
+      <ApiKeyEditDialog
+        open
+        busy={false}
+        apiKey={createApiKey({ codexRiskRoutingMode: "classify_once" })}
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    screen.getByRole("combobox", { name: "Codex risk routing" }).focus();
+    await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+    });
+    expect(onSubmit.mock.calls[0][0].codexRiskRoutingMode).toBe("reactive_non_kyc");
+  });
 });
 
 describe("hasLimitRuleChanges", () => {

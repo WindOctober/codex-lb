@@ -138,6 +138,11 @@ export function ApiKeyTable({ keys, busy, onEdit, onDelete, onRegenerate }: ApiK
                     {apiKey.isActive ? "Active" : "Disabled"}
                   </Badge>
                   {(apiKey.allowedGroups ?? []).length > 0 ? <Badge variant="outline">Groups</Badge> : null}
+                  <Badge variant="outline">
+                    {apiKey.codexRiskRoutingMode === "reactive_non_kyc"
+                      ? "Non-KYC until warning"
+                      : "Classify once"}
+                  </Badge>
                 </div>
               </TableCell>
               <TableCell className="pr-4 text-right">

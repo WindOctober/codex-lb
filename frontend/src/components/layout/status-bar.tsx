@@ -8,10 +8,19 @@ import { getSettings } from "@/features/settings/api";
 import { formatTimeLong } from "@/utils/formatters";
 
 function getRoutingLabel(
-  strategy: "high_waterline" | "primary_drain" | "usage_weighted" | "capacity_weighted",
+  strategy:
+    | "high_waterline"
+    | "primary_drain"
+    | "usage_weighted"
+    | "capacity_weighted"
+    | "least_loaded",
   sticky: boolean,
   preferEarlier: boolean,
 ): string {
+  if (strategy === "least_loaded") {
+    if (sticky) return "Least loaded + Sticky affinity";
+    return "Least loaded";
+  }
   if (strategy === "high_waterline") {
     if (sticky && preferEarlier) return "High waterline + Sticky + Early reset";
     if (sticky) return "High waterline + Sticky threads";
@@ -25,7 +34,8 @@ function getRoutingLabel(
     return "Primary drain";
   }
   if (strategy === "capacity_weighted") {
-    if (sticky && preferEarlier) return "Capacity weighted + Sticky + Early reset";
+    if (sticky && preferEarlier)
+      return "Capacity weighted + Sticky + Early reset";
     if (sticky) return "Capacity weighted + Sticky threads";
     if (preferEarlier) return "Capacity weighted + Early reset";
     return "Capacity weighted";
@@ -39,7 +49,8 @@ function getRoutingLabel(
 export function StatusBar() {
   const { data: lastSyncAt = null } = useQuery({
     queryKey: ["dashboard", "overview", DEFAULT_OVERVIEW_TIMEFRAME],
-    queryFn: () => getDashboardOverview({ timeframe: DEFAULT_OVERVIEW_TIMEFRAME }),
+    queryFn: () =>
+      getDashboardOverview({ timeframe: DEFAULT_OVERVIEW_TIMEFRAME }),
     refetchInterval: 60_000,
     refetchIntervalInBackground: false,
     select: (data) => data.lastSyncAt,
@@ -53,7 +64,11 @@ export function StatusBar() {
   const [isLive, setIsLive] = useState(false);
   useEffect(() => {
     function check() {
-      setIsLive(lastSyncAt ? Date.now() - new Date(lastSyncAt).getTime() < 60_000 : false);
+      setIsLive(
+        lastSyncAt
+          ? Date.now() - new Date(lastSyncAt).getTime() < 60_000
+          : false,
+      );
     }
     check();
     const id = setInterval(check, 10_000);
@@ -61,7 +76,11 @@ export function StatusBar() {
   }, [lastSyncAt]);
 
   const routingLabel = settings
-    ? getRoutingLabel(settings.routingStrategy, settings.stickyThreadsEnabled, settings.preferEarlierResetAccounts)
+    ? getRoutingLabel(
+        settings.routingStrategy,
+        settings.stickyThreadsEnabled,
+        settings.preferEarlierResetAccounts,
+      )
     : "—";
 
   return (
@@ -69,7 +88,10 @@ export function StatusBar() {
       <div className="mx-auto flex w-full max-w-[1500px] flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1.5">
           {isLive ? (
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" title="Live" />
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+              title="Live"
+            />
           ) : (
             <Activity className="h-3 w-3" aria-hidden="true" />
           )}

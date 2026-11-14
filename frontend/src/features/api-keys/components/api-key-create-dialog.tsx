@@ -18,7 +18,12 @@ import { ExpiryPicker } from "@/features/api-keys/components/expiry-picker";
 import { GroupSelector } from "@/features/api-keys/components/group-selector";
 import { LimitRulesEditor } from "@/features/api-keys/components/limit-rules-editor";
 import { ModelMultiSelect } from "@/features/api-keys/components/model-multi-select";
-import type { ApiKeyCreateRequest, LimitRuleCreate, ServiceTierType } from "@/features/api-keys/schemas";
+import type {
+  ApiKeyCreateRequest,
+  CodexRiskRoutingMode,
+  LimitRuleCreate,
+  ServiceTierType,
+} from "@/features/api-keys/schemas";
 import {
   Select,
   SelectContent,
@@ -54,6 +59,7 @@ export function ApiKeyCreateDialog({ open, busy, onOpenChange, onSubmit }: ApiKe
   const [enforcedServiceTier, setEnforcedServiceTier] = useState("none");
   const [allowedGroups, setAllowedGroups] = useState<string[]>([]);
   const [preferredGroups, setPreferredGroups] = useState<string[]>([]);
+  const [codexRiskRoutingMode, setCodexRiskRoutingMode] = useState<CodexRiskRoutingMode>("classify_once");
 
   const handleSubmit = async (values: FormValues) => {
     const validLimits = limitRules.filter((r) => r.maxValue > 0);
@@ -65,6 +71,7 @@ export function ApiKeyCreateDialog({ open, busy, onOpenChange, onSubmit }: ApiKe
       enforcedServiceTier: enforcedServiceTier === "none" ? null : enforcedServiceTier as ServiceTierType,
       allowedGroups,
       preferredGroups: preferredGroups.map((group, index) => ({ group, priority: (index + 1) * 10 })),
+      codexRiskRoutingMode,
       expiresAt: expiresAt?.toISOString(),
       limits: validLimits.length > 0 ? validLimits : undefined,
     };
@@ -82,6 +89,7 @@ export function ApiKeyCreateDialog({ open, busy, onOpenChange, onSubmit }: ApiKe
     setEnforcedServiceTier("none");
     setAllowedGroups([]);
     setPreferredGroups([]);
+    setCodexRiskRoutingMode("classify_once");
     onOpenChange(false);
   };
 
@@ -139,6 +147,25 @@ export function ApiKeyCreateDialog({ open, busy, onOpenChange, onSubmit }: ApiKe
                     ordered
                   />
                   <p className="text-xs text-muted-foreground">Order sets priority from highest to lowest.</p>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-sm font-medium">Codex risk routing</label>
+                  <Select
+                    value={codexRiskRoutingMode}
+                    onValueChange={(value) => setCodexRiskRoutingMode(value as CodexRiskRoutingMode)}
+                  >
+                    <SelectTrigger aria-label="Codex risk routing">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="classify_once">Classify once per session</SelectItem>
+                      <SelectItem value="reactive_non_kyc">Non-KYC until warning</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">
+                    Reactive mode skips the pre-classifier, stays non-KYC, then requires KYC after an upstream warning.
+                  </p>
                 </div>
 
                 <div className="space-y-1">

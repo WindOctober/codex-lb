@@ -10,9 +10,7 @@ import { AuthGate } from "@/features/auth/components/auth-gate";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
 import { AccountsPage } from "@/features/accounts/components/accounts-page";
 import { ApisPage } from "@/features/apis/components/apis-page";
-import { CodexResetForecastPage } from "@/features/codex-reset-forecast/components/codex-reset-forecast-page";
 import { DashboardPage } from "@/features/dashboard/components/dashboard-page";
-import { MailPage } from "@/features/mail/components/mail-page";
 import { NewsPage } from "@/features/news/components/news-page";
 import { ProcessesPage } from "@/features/processes/components/processes-page";
 import { ScholarPage } from "@/features/scholar/components/scholar-page";
@@ -82,11 +80,9 @@ export default function App() {
           <Route element={<AppLayout />}>
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
             <Route path="/dashboard" element={<DashboardPage />} />
-            <Route path="/reset-odds" element={<CodexResetForecastPage />} />
             <Route path="/processes" element={<ProcessesPage />} />
             <Route path="/accounts" element={<AccountsPage />} />
             <Route path="/apis" element={<ApisPage />} />
-            <Route path="/mail" element={<MailPage />} />
             <Route
               path="/news"
               element={(

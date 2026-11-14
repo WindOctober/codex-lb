@@ -1,14 +1,13 @@
-import { CalendarClock, Save, Star, User, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Star, User } from "lucide-react";
 
 import { isEmailLabel } from "@/components/blur-email";
 import { KycAccountName } from "@/components/kyc-account-name";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { AccountActions } from "@/features/accounts/components/account-actions";
+import { AccountProMaxBanner } from "@/features/accounts/components/account-promax-banner";
 import { AccountRoutingPanel } from "@/features/accounts/components/account-routing-panel";
+import { AccountSubscriptionPanel } from "@/features/accounts/components/account-subscription-panel";
 import { AccountTokenInfo } from "@/features/accounts/components/account-token-info";
 import { AccountUsagePanel } from "@/features/accounts/components/account-usage-panel";
 import type { AccountSummary } from "@/features/accounts/schemas";
@@ -59,10 +58,6 @@ export function AccountDetail({
     account?.providerKind !== "api_key",
   );
   const blurred = usePrivacyStore((s) => s.blurred);
-  const savedRenewalInput = useMemo(
-    () => toDateInputValue(account?.subscriptionRenewsAt),
-    [account?.subscriptionRenewsAt],
-  );
 
   if (!account) {
     return (
@@ -88,8 +83,7 @@ export function AccountDetail({
       ? account.email
       : null;
   const idSuffix = showAccountId ? ` (${compactId})` : "";
-  const drainPriorityEnabled =
-    account.primaryDrainPriorityEnabled ?? false;
+  const drainPriorityEnabled = account.primaryDrainPriorityEnabled ?? false;
 
   return (
     <div
@@ -162,6 +156,11 @@ export function AccountDetail({
         </Button>
       </div>
 
+      <AccountProMaxBanner
+        planType={account.planType}
+        providerKind={account.providerKind}
+        kycEnabled={account.kycEnabled}
+      />
       <AccountUsagePanel account={account} trends={trends} />
       <AccountRoutingPanel
         key={`${account.accountId}:${account.configuredPriority ?? 0}:${(account.groups ?? []).join(",")}`}
@@ -170,14 +169,22 @@ export function AccountDetail({
         onUpdateRouting={onUpdateRouting}
         onTestAvailability={onTestAvailability}
       />
-      <AccountSubscriptionPanel
-        key={`${account.accountId}:${savedRenewalInput}`}
-        account={account}
-        busy={busy}
-        savedRenewalInput={savedRenewalInput}
-        onUpdateRouting={onUpdateRouting}
-      />
       <AccountTokenInfo account={account} />
+      <AccountSubscriptionPanel
+        value={account.subscriptionRenewsAt}
+        busy={busy}
+        onSave={(value) =>
+          onUpdateRouting(
+            account.accountId,
+            account.configuredPriority ?? 0,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            value,
+          )
+        }
+      />
       <AccountActions
         account={account}
         busy={busy}
@@ -196,118 +203,4 @@ export function AccountDetail({
       />
     </div>
   );
-}
-
-type AccountSubscriptionPanelProps = {
-  account: AccountSummary;
-  busy: boolean;
-  savedRenewalInput: string;
-  onUpdateRouting: AccountDetailProps["onUpdateRouting"];
-};
-
-function AccountSubscriptionPanel({
-  account,
-  busy,
-  savedRenewalInput,
-  onUpdateRouting,
-}: AccountSubscriptionPanelProps) {
-  const [renewalInput, setRenewalInput] = useState(savedRenewalInput);
-  const renewalIso = fromDateInputValue(renewalInput);
-  const changed = renewalInput !== savedRenewalInput;
-  const canSave = changed && renewalIso !== null;
-  const canClear = Boolean(account.subscriptionRenewsAt || renewalInput);
-
-  return (
-    <section className="rounded-lg border bg-muted/20 p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <CalendarClock className="h-4 w-4 text-muted-foreground" />
-          <h3 className="text-sm font-semibold">Subscription renewal</h3>
-        </div>
-        <span className="text-xs text-muted-foreground">
-          {formatSubscriptionRenewal(account.subscriptionRenewsAt)}
-        </span>
-      </div>
-
-      <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
-        <div className="space-y-1.5">
-          <Label htmlFor={`subscription-renews-at-${account.accountId}`}>
-            Renews on
-          </Label>
-          <Input
-            id={`subscription-renews-at-${account.accountId}`}
-            type="date"
-            value={renewalInput}
-            onChange={(event) => setRenewalInput(event.target.value)}
-          />
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-9 gap-1.5"
-          disabled={busy || !canSave}
-          onClick={() =>
-            void onUpdateRouting(
-              account.accountId,
-              account.configuredPriority ?? 0,
-              account.kycEnabled ?? false,
-              account.fastServiceTierEnabled ?? false,
-              undefined,
-              account.primaryDrainPriorityEnabled ?? false,
-              renewalIso,
-            )
-          }
-        >
-          <Save className="h-3.5 w-3.5" />
-          Save
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-9 gap-1.5"
-          disabled={busy || !canClear}
-          onClick={() =>
-            void onUpdateRouting(
-              account.accountId,
-              account.configuredPriority ?? 0,
-              account.kycEnabled ?? false,
-              account.fastServiceTierEnabled ?? false,
-              undefined,
-              account.primaryDrainPriorityEnabled ?? false,
-              null,
-            )
-          }
-        >
-          <X className="h-3.5 w-3.5" />
-          Clear
-        </Button>
-      </div>
-    </section>
-  );
-}
-
-function toDateInputValue(value: string | null | undefined): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toISOString().slice(0, 10);
-}
-
-function fromDateInputValue(value: string): string | null {
-  if (!value) return null;
-  const date = new Date(`${value}T00:00:00.000Z`);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.toISOString();
-}
-
-function formatSubscriptionRenewal(value: string | null | undefined): string {
-  if (!value) return "Not set";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Not set";
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeZone: "UTC",
-  }).format(date);
 }

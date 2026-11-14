@@ -4,6 +4,7 @@ import { KycAccountName } from "@/components/kyc-account-name";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
+import { AccountQualityBadge } from "@/features/accounts/components/account-quality-panel";
 import type { AccountSummary } from "@/features/accounts/schemas";
 import {
   normalizeStatus,
@@ -91,6 +92,24 @@ function accountListVisual(account: AccountSummary): AccountListVisual {
     };
   }
 
+  if (plan === "promax") {
+    return {
+      label: account.kycEnabled ? "Pro Max + KYC" : "Pro Max",
+      subtitle: "Pro family · Max tier",
+      icon: Crown,
+      rowClassName:
+        "border-amber-400/40 bg-[radial-gradient(ellipse_at_top_right,rgba(251,191,36,0.22),transparent_65%),linear-gradient(135deg,rgba(255,251,235,0.95),rgba(254,243,199,0.5))] dark:border-amber-300/30 dark:bg-[radial-gradient(ellipse_at_top_right,rgba(251,191,36,0.20),transparent_65%),linear-gradient(135deg,#211d14,#111318)] hover:border-amber-500/70 dark:hover:border-amber-200/60",
+      selectedClassName:
+        "ring-1 ring-amber-500/45 shadow-[0_8px_28px_-12px_rgba(180,120,20,0.35)] dark:ring-amber-200/45 dark:shadow-[0_8px_32px_-12px_rgba(251,191,36,0.25)]",
+      titleClassName: "font-semibold text-amber-950 dark:text-amber-50",
+      iconClassName:
+        "border-amber-500/40 bg-gradient-to-br from-amber-200/70 to-yellow-100 text-amber-800 shadow-sm dark:border-amber-200/40 dark:from-amber-300/25 dark:to-amber-500/5 dark:text-amber-200",
+      badgeClassName:
+        "border-amber-500/40 bg-amber-100/80 text-amber-900 dark:border-amber-200/35 dark:bg-amber-200/10 dark:text-amber-100",
+      railClassName: "from-amber-400 via-yellow-200 to-orange-400",
+    };
+  }
+
   if (plan === "pro") {
     return {
       label: account.kycEnabled ? "Pro + KYC" : "Pro",
@@ -143,8 +162,8 @@ function accountListVisual(account: AccountSummary): AccountListVisual {
   }
 
   return {
-    label: "Free",
-    subtitle: "General account lane",
+    label: plan ? formatSlug(plan) : "Unknown",
+    subtitle: plan === "free" ? "General account lane" : "Account plan",
     icon: ShieldCheck,
     rowClassName:
       "border-emerald-500/8 bg-[linear-gradient(135deg,rgba(16,185,129,0.06),rgba(15,23,42,0.02),transparent_74%)] hover:border-emerald-300/20 hover:bg-emerald-950/8",
@@ -181,8 +200,7 @@ export function AccountListItem({
   const groupSummary = account.groups?.length
     ? `Groups ${account.groups.slice(0, 3).join(" / ")}`
     : null;
-  const drainPriorityEnabled =
-    account.primaryDrainPriorityEnabled ?? false;
+  const drainPriorityEnabled = account.primaryDrainPriorityEnabled ?? false;
   const hasResetCredits = resetCreditCount > 0;
   const detailText = emailSubtitle
     ? `${emailSubtitle}${idSuffix}`
@@ -231,11 +249,12 @@ export function AccountListItem({
               {title}
             </KycAccountName>
           </p>
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+          <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5">
+            <AccountQualityBadge quality={account.quality} />
             <Badge
               variant="outline"
               className={cn(
-                "h-5 rounded-full px-2 text-[10px] font-semibold uppercase tracking-[0.12em]",
+                "h-5 shrink-0 rounded-full px-2 text-[10px] font-semibold uppercase tracking-[0.12em]",
                 visual.badgeClassName,
               )}
             >

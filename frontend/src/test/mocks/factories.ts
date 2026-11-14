@@ -43,14 +43,9 @@ import {
 	RequestLogSchema,
 	RequestLogsResponseSchema,
 } from "@/features/dashboard/schemas";
-import type { CodexResetForecast } from "@/features/codex-reset-forecast/schemas";
-import { CodexResetForecastSchema } from "@/features/codex-reset-forecast/schemas";
 import type { DashboardSettings } from "@/features/settings/schemas";
 import { DashboardSettingsSchema } from "@/features/settings/schemas";
 
-// Backward-compatible type aliases
-export type RequestLogEntry = RequestLog;
-export type DashboardAuthSession = AuthSession;
 export type OauthCompleteResponse = z.infer<typeof OauthCompleteResponseSchema>;
 
 export type {
@@ -67,7 +62,6 @@ export type {
 	ApiKeyCreateResponse,
 	ApiKeyTrendsResponse,
 	ApiKeyUsage7DayResponse,
-	CodexResetForecast,
 };
 
 const BASE_TIME = new Date("2026-01-01T12:00:00Z");
@@ -253,8 +247,8 @@ export function createDashboardOverview(
 }
 
 export function createRequestLogEntry(
-	overrides: Partial<RequestLogEntry> = {},
-): RequestLogEntry {
+	overrides: Partial<RequestLog> = {},
+): RequestLog {
 	return RequestLogSchema.parse({
 		requestedAt: offsetIso(-1),
 		accountId: "acc_primary",
@@ -277,7 +271,7 @@ export function createRequestLogEntry(
 	});
 }
 
-export function createDefaultRequestLogs(): RequestLogEntry[] {
+export function createDefaultRequestLogs(): RequestLog[] {
 	return [
 		createRequestLogEntry(),
 		createRequestLogEntry({
@@ -307,7 +301,7 @@ export function createDefaultRequestLogs(): RequestLogEntry[] {
 }
 
 export function createRequestLogsResponse(
-	requests: RequestLogEntry[],
+	requests: RequestLog[],
 	total: number,
 	hasMore: boolean,
 ): RequestLogsResponse {
@@ -490,8 +484,8 @@ export function createBridgeRuntime(overrides: Partial<BridgeRuntime> = {}): Bri
 }
 
 export function createDashboardAuthSession(
-	overrides: Partial<DashboardAuthSession> = {},
-): DashboardAuthSession {
+	overrides: Partial<AuthSession> = {},
+): AuthSession {
 	return AuthSessionSchema.parse({
 		authenticated: true,
 		passwordRequired: true,
@@ -513,106 +507,13 @@ export function createDashboardSettings(
 			ignoreFiveHourLimit: false,
 			routingStrategy: "high_waterline",
 		openaiCacheAffinityMaxAgeSeconds: 300,
+		starredAccountOverrideEnabled: false,
 		importWithoutOverwrite: false,
 		totpRequiredOnLogin: false,
 		totpConfigured: true,
 		apiKeyAuthEnabled: true,
 		newsRefreshEnabled: false,
 		scholarRefreshEnabled: false,
-		...overrides,
-	});
-}
-
-export function createCodexResetForecast(
-	overrides: Partial<CodexResetForecast> = {},
-): CodexResetForecast {
-	return CodexResetForecastSchema.parse({
-		generatedAt: "2026-05-28T08:00:00Z",
-		horizonHours: 24,
-		probability: 0.08,
-		probabilityPercent: 8,
-		probabilityLevel: "low",
-		confidence: "medium",
-		summary: "Low near-term reset odds because no active Tibo/Sam precursor is present.",
-		modelVersion: "codex-reset-heuristic-2026-05-28",
-		sourceNote: "Deterministic heuristic seeded from confirmed May 2026 reset examples.",
-		collectionStatus: {
-			refreshEnabled: true,
-			refreshInProgress: false,
-			lastStartedAt: "2026-05-28T07:00:00Z",
-			lastCompletedAt: "2026-05-28T07:03:00Z",
-			lastError: null,
-			nextRefreshDueAt: "2026-05-28T08:03:00Z",
-		},
-		currentEvidence: [
-			{
-				kind: "no_active_signal",
-				label: "No active public signal",
-				summary: "No Tibo/Sam reset precursor has been supplied for the current 24-hour scoring window.",
-				observedAt: null,
-				url: null,
-				source: "local heuristic",
-				ageHours: null,
-				score: 0,
-			},
-		],
-		latestXItems: [
-			{
-				authorHandle: "@thsottiaux",
-				kind: "reply",
-				observedAt: "2026-05-28T07:30:00Z",
-				text: "No reset signal here, just a recent Codex-related reply used to show the collector output.",
-				translatedTextZh: "这里没有重置信号，只是一条用于展示采集器输出的近期 Codex 相关回复。",
-					url: "https://x.com/thsottiaux/status/example-latest",
-					replyTo: "@example",
-					parent: {
-						authorHandle: "@example",
-						text: "Please reset Codex limits.",
-						translatedTextZh: "请重置 Codex 限额。",
-						url: "https://x.com/example/status/parent",
-					},
-					resetRelevance: "none",
-				relevanceSummary: "近期检查到的回复，不是重置预兆。",
-			},
-		],
-		scoreFactors: [
-			{
-				key: "baseline",
-				label: "Historical baseline",
-				value: 0.08,
-				description: "Base rate from the observed May 2026 reset cadence.",
-			},
-			{
-				key: "current_signal",
-				label: "Current public signal",
-				value: 0,
-				description: "Highest weighted recent Tibo/Sam reset-related signal.",
-			},
-		],
-		historicalExamples: [
-			{
-				label: "May 17 full reset",
-				classification: "explicit announcement",
-				signalAt: "2026-05-16T00:31:50Z",
-				resetAt: "2026-05-16T17:51:03Z",
-				leadTimeHours: 17.32,
-				signalSummary: "Tibo said he would reset usage limits that evening.",
-				resetSummary: "Tibo confirmed Codex usage limits had been reset across all paid plans.",
-				signalUrl: "https://x.com/thsottiaux/status/2055446089957036402",
-				resetUrl: "https://x.com/thsottiaux/status/2055707616605835333",
-			},
-			{
-				label: "May 20 Sam/Tibo reset",
-				classification: "short informal trigger",
-				signalAt: "2026-05-19T18:31:16Z",
-				resetAt: "2026-05-19T21:34:37Z",
-				leadTimeHours: 3.06,
-				signalSummary: "Sam posted that one like would make Tibo reset Codex rate limits.",
-				resetSummary: "Tibo said he went and did the thing.",
-				signalUrl: "https://x.com/sama/status/2056804900017947046",
-				resetUrl: "https://x.com/thsottiaux/status/2056851041132696025",
-			},
-		],
 		...overrides,
 	});
 }

@@ -217,6 +217,7 @@ export function AccountsPage() {
                 Capacity weighted
               </SelectItem>
               <SelectItem value="usage_weighted">Usage weighted</SelectItem>
+              <SelectItem value="least_loaded">Least loaded</SelectItem>
             </SelectContent>
           </Select>
         </div>

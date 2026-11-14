@@ -42,7 +42,7 @@ function kindLabel(kind: StickySessionKind): string {
 }
 
 function stickySessionRowId(entry: StickySessionIdentifier): string {
-  return `${entry.kind}:${entry.key}`;
+  return `${entry.tenantId}:${entry.kind}:${entry.key}`;
 }
 
 const EMPTY_STICKY_SESSION_ENTRIES: StickySessionEntry[] = [];
@@ -103,7 +103,7 @@ export function StickySessionsSection() {
     () =>
       entries
         .filter((entry) => selectedRowIdSet.has(stickySessionRowId(entry)))
-        .map(({ key, kind }) => ({ key, kind })),
+        .map(({ tenantId, key, kind }) => ({ tenantId, key, kind })),
     [entries, selectedRowIdSet],
   );
   const selectedCount = selectedEntries.length;
@@ -291,7 +291,7 @@ export function StickySessionsSection() {
                     const expires = entry.expiresAt ? formatTimeLong(entry.expiresAt) : null;
                     const selected = selectedRowIdSet.has(stickySessionRowId(entry));
                     return (
-                      <TableRow key={`${entry.kind}:${entry.key}`} data-state={selected ? "selected" : undefined}>
+                      <TableRow key={stickySessionRowId(entry)} data-state={selected ? "selected" : undefined}>
                         <TableCell className="pl-4">
                           <Checkbox
                             aria-label={`Select sticky session ${entry.key}`}
@@ -326,7 +326,9 @@ export function StickySessionsSection() {
                             variant="ghost"
                             className="text-destructive hover:text-destructive"
                             disabled={busy}
-                            onClick={() => deleteDialog.show({ key: entry.key, kind: entry.kind })}
+                            onClick={() =>
+                              deleteDialog.show({ tenantId: entry.tenantId, key: entry.key, kind: entry.kind })
+                            }
                           >
                             Remove
                           </Button>

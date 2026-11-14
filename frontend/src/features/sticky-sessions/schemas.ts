@@ -3,12 +3,14 @@ import { z } from "zod";
 export const STICKY_SESSION_KINDS = ["codex_session", "sticky_thread", "prompt_cache"] as const;
 export const STICKY_SESSION_SORT_FIELDS = ["updated_at", "created_at", "account", "key"] as const;
 export const STICKY_SESSION_SORT_DIRECTIONS = ["asc", "desc"] as const;
+export const LEGACY_STICKY_TENANT_ID = "legacy:shared";
 
 export const StickySessionKindSchema = z.enum(STICKY_SESSION_KINDS);
 export const StickySessionSortBySchema = z.enum(STICKY_SESSION_SORT_FIELDS);
 export const StickySessionSortDirSchema = z.enum(STICKY_SESSION_SORT_DIRECTIONS);
 
 export const StickySessionEntrySchema = z.object({
+  tenantId: z.string().min(1).default(LEGACY_STICKY_TENANT_ID),
   key: z.string().min(1),
   displayName: z.string().min(1),
   kind: StickySessionKindSchema,
@@ -19,6 +21,7 @@ export const StickySessionEntrySchema = z.object({
 });
 
 export const StickySessionIdentifierSchema = z.object({
+  tenantId: z.string().min(1).default(LEGACY_STICKY_TENANT_ID),
   key: z.string().min(1),
   kind: StickySessionKindSchema,
 });
@@ -29,12 +32,14 @@ export const StickySessionsDeleteRequestSchema = z.object({
     .min(1)
     .max(500)
     .refine(
-      (sessions) => new Set(sessions.map((session) => `${session.kind}:${session.key}`)).size === sessions.length,
+      (sessions) =>
+        new Set(sessions.map((session) => `${session.tenantId}:${session.kind}:${session.key}`)).size === sessions.length,
       "Duplicate sticky session targets are not allowed",
     ),
 });
 
 export const StickySessionDeleteFailureSchema = z.object({
+  tenantId: z.string().min(1).default(LEGACY_STICKY_TENANT_ID),
   key: z.string().min(1),
   kind: StickySessionKindSchema,
   reason: z.string().min(1),
@@ -64,6 +69,7 @@ export const StickySessionsDeleteResponseSchema = z.object({
 });
 
 export const StickySessionsDeleteFilteredRequestSchema = z.object({
+  tenantId: z.string().min(1).optional(),
   staleOnly: z.boolean().default(false),
   accountQuery: z.string().default(""),
   keyQuery: z.string().default(""),
@@ -75,6 +81,7 @@ export const StickySessionsDeleteFilteredResponseSchema = z.object({
 
 export const StickySessionsPurgeRequestSchema = z.object({
   staleOnly: z.boolean().default(true),
+  tenantId: z.string().min(1).optional(),
 });
 
 export const StickySessionsPurgeResponseSchema = z.object({

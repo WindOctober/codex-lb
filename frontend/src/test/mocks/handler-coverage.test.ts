@@ -25,17 +25,8 @@ const EXPECTED_ENDPOINTS = [
   // dashboard
   "GET /api/dashboard/overview",
   "GET /api/dashboard/bridge-runtime",
-  "GET /api/codex-reset/forecast",
   "GET /api/request-logs",
   "GET /api/request-logs/options",
-  // mail
-  "GET /api/mail/accounts",
-  "POST /api/mail/accounts",
-  "POST /api/mail/accounts/:accountId/sync",
-  "GET /api/mail/messages",
-  "GET /api/mail/focus-rules",
-  "POST /api/mail/focus-rules",
-  "PATCH /api/mail/focus-rules/:ruleId",
   // accounts
   "GET /api/accounts",
   "POST /api/accounts/import",

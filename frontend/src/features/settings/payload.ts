@@ -12,6 +12,7 @@ export function buildSettingsUpdateRequest(
     routingStrategy: settings.routingStrategy,
     openaiCacheAffinityMaxAgeSeconds: settings.openaiCacheAffinityMaxAgeSeconds,
     kycRoutingEnforcementEnabled: settings.kycRoutingEnforcementEnabled,
+    starredAccountOverrideEnabled: settings.starredAccountOverrideEnabled,
     importWithoutOverwrite: settings.importWithoutOverwrite,
     totpRequiredOnLogin: settings.totpRequiredOnLogin,
     apiKeyAuthEnabled: settings.apiKeyAuthEnabled,

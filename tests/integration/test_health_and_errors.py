@@ -35,6 +35,15 @@ async def test_api_not_found_returns_dashboard_payload(async_client):
 
 
 @pytest.mark.asyncio
+async def test_retired_codex_reset_forecast_endpoint_is_not_found(async_client):
+    response = await async_client.get("/api/codex-reset/forecast")
+
+    assert response.status_code == 404
+    payload = response.json()
+    assert payload["error"]["code"] == "http_404"
+
+
+@pytest.mark.asyncio
 async def test_spa_route_path_returns_index_html(async_client, tmp_path):
     index = _STATIC_DIR / "index.html"
     created = not index.exists()

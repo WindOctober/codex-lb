@@ -231,9 +231,6 @@ class Settings(BaseSettings):
     news_refresh_enabled: bool = False
     trendradar_refresh_enabled: bool = False
     scholar_refresh_enabled: bool = False
-    codex_reset_forecast_refresh_enabled: bool = True
-    codex_reset_forecast_refresh_interval_seconds: int = Field(default=43200, gt=0)
-    codex_reset_forecast_initial_delay_seconds: int = Field(default=5, ge=0)
     model_registry_client_version: str = "0.150.0"
     model_context_window_overrides: Annotated[dict[str, int], NoDecode] = Field(default_factory=dict)
     proxy_unauthenticated_client_cidrs: Annotated[list[str], NoDecode] = Field(default_factory=list)

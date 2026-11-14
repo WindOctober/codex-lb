@@ -55,6 +55,7 @@ describe("ApiKeySchema", () => {
 
     expect(parsed.limits).toEqual([]);
     expect(parsed.kycOnly).toBe(false);
+    expect(parsed.codexRiskRoutingMode).toBe("classify_once");
   });
 });
 
@@ -83,6 +84,7 @@ describe("ApiKeyUpdateRequestSchema", () => {
       name: "Updated Key",
       allowedModels: ["gpt-4.1-mini"],
       kycOnly: true,
+      codexRiskRoutingMode: "reactive_non_kyc",
       weeklyTokenLimit: 50000,
       expiresAt: ISO,
       isActive: false,
@@ -90,12 +92,21 @@ describe("ApiKeyUpdateRequestSchema", () => {
 
     expect(parsed.name).toBe("Updated Key");
     expect(parsed.kycOnly).toBe(true);
+    expect(parsed.codexRiskRoutingMode).toBe("reactive_non_kyc");
     expect(parsed.isActive).toBe(false);
   });
 
   it("rejects invalid weeklyTokenLimit", () => {
     const result = ApiKeyUpdateRequestSchema.safeParse({
       weeklyTokenLimit: 0,
+    });
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an unknown Codex risk-routing mode", () => {
+    const result = ApiKeyUpdateRequestSchema.safeParse({
+      codexRiskRoutingMode: "non_kyc_only",
     });
 
     expect(result.success).toBe(false);
