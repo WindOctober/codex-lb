@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Iterator, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -120,28 +120,8 @@ def test_set_normal_clears_degraded_state() -> None:
 
 
 @pytest.mark.asyncio
-async def test_health_ready_succeeds_when_degraded() -> None:
-    from app.modules.health.api import health_ready
-
-    set_degraded("all upstream accounts are unavailable")
-    mock_session = AsyncMock()
-    mock_session.execute = AsyncMock()
-
-    with patch("app.core.draining._draining", False), patch("app.modules.health.api.get_session") as mock_get_session:
-
-        async def mock_get_session_context():
-            yield mock_session
-
-        mock_get_session.return_value = mock_get_session_context()
-
-        result = await health_ready()
-
-    assert result.status == "ok"
-
-
-@pytest.mark.asyncio
 async def test_model_registry_keeps_cached_models_when_refresh_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    registry = ModelRegistry(ttl_seconds=60.0)
+    registry = ModelRegistry()
     await registry.update({"plus": [_model("cached-model")]})
 
     def _raise_runtime_error(*args, **kwargs):

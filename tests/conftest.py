@@ -152,9 +152,9 @@ def _reset_global_state() -> None:
     except Exception:
         pass
     try:
-        from app.core.shutdown import set_bridge_drain_active
+        from app.core.shutdown import reset
 
-        set_bridge_drain_active(False)
+        reset()
     except Exception:
         pass
     try:
