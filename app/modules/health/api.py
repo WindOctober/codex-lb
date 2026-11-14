@@ -8,6 +8,7 @@ from sqlalchemy import select as sa_select
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import shutdown
 from app.core.config.settings import get_settings
 from app.core.utils.time import utcnow
 from app.db.models import BridgeRingMember
@@ -30,15 +31,7 @@ async def health_live() -> HealthCheckResponse:
 
 @router.get("/health/ready", response_model=HealthCheckResponse)
 async def health_ready() -> HealthCheckResponse:
-    draining = False
-    try:
-        import app.core.draining as draining_module
-
-        draining = getattr(draining_module, "_draining", False)
-    except (ImportError, AttributeError):
-        pass
-
-    if draining:
+    if shutdown.is_draining():
         raise HTTPException(status_code=503, detail="Service is draining")
 
     try:
@@ -83,10 +76,8 @@ async def start_internal_drain(request: Request) -> HealthCheckResponse:
     if client_host not in {"127.0.0.1", "::1", "localhost"}:
         raise HTTPException(status_code=403, detail="Loopback access required")
 
-    import app.core.shutdown as shutdown_state
-
-    shutdown_state.set_bridge_drain_active(True)
-    shutdown_state.set_draining(True)
+    shutdown.set_bridge_drain_active(True)
+    shutdown.set_draining(True)
 
     proxy_service = getattr(request.app.state, "proxy_service", None)
     if proxy_service is not None and hasattr(proxy_service, "mark_http_bridge_draining"):

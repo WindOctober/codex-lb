@@ -59,7 +59,7 @@ async def test_health_ready_db_ok():
     mock_session.execute = AsyncMock()
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", True),
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_session") as mock_get_session,
@@ -103,20 +103,15 @@ async def test_health_ready_db_error():
 async def test_health_ready_draining():
     from app.modules.health.api import health_ready
 
-    with patch("builtins.__import__") as mock_import:
-        mock_draining = MagicMock()
-        mock_draining._draining = True
-
-        def import_side_effect(name, *args, **kwargs):
-            if name == "app.core.draining":
-                return mock_draining
-            return __import__(name, *args, **kwargs)
-
-        mock_import.side_effect = import_side_effect
-
+    with (
+        patch("app.core.shutdown._draining", True),
+        patch("app.modules.health.api.get_session") as mock_get_session,
+    ):
         with pytest.raises(HTTPException) as exc_info:
             await health_ready()
         assert exc_info.value.status_code == 503
+        assert exc_info.value.detail == "Service is draining"
+        mock_get_session.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -130,7 +125,7 @@ async def test_health_ready_ignores_upstream_state():
     mock_session.execute = AsyncMock()
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", True),
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_session") as mock_get_session,
@@ -158,7 +153,7 @@ async def test_health_ready_circuit_breaker_disabled_returns_200():
     mock_session.execute = AsyncMock()
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", True),
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_session") as mock_get_session,
@@ -186,7 +181,7 @@ async def test_health_ready_fails_when_active_ring_exists_but_instance_is_missin
     mock_session.execute = AsyncMock()
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", True),
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_session") as mock_get_session,
@@ -222,7 +217,7 @@ async def test_health_ready_allows_empty_bridge_ring_while_instance_registers():
     mock_session.execute = AsyncMock()
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", True),
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_session") as mock_get_session,
@@ -256,7 +251,7 @@ async def test_health_ready_fails_when_bridge_ring_lookup_errors():
     mock_session.execute = AsyncMock()
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", True),
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_session") as mock_get_session,
@@ -292,7 +287,7 @@ async def test_health_ready_fails_when_bridge_registration_is_not_complete():
     mock_session.execute = AsyncMock()
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", True),
         patch("app.core.startup._bridge_registration_complete", False),
         patch("app.modules.health.api.get_session") as mock_get_session,
@@ -319,7 +314,7 @@ async def test_health_ready_fails_when_bridge_durable_schema_is_not_ready():
     from app.modules.health import api as health_api
 
     with (
-        patch("app.core.draining._draining", False),
+        patch("app.core.shutdown._draining", False),
         patch("app.core.startup._bridge_durable_schema_ready", False),
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_settings") as mock_settings,

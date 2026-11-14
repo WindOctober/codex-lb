@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
+from ipaddress import IPv4Network, IPv6Network
 from typing import cast
 
 from fastapi import FastAPI, Request
@@ -11,6 +11,13 @@ from fastapi.responses import JSONResponse, Response
 from app.core.config.settings import get_settings
 from app.core.errors import openai_error
 from app.core.middleware.firewall_cache import get_firewall_ip_cache
+from app.core.request_locality import (
+    _is_trusted_proxy_source,
+    _is_valid_ip,
+)
+from app.core.request_locality import (
+    parse_trusted_proxy_networks as _parse_trusted_proxy_networks,
+)
 from app.db.session import get_background_session
 from app.modules.firewall.repository import FirewallRepository
 from app.modules.firewall.service import FirewallRepositoryPort, FirewallService
@@ -74,20 +81,6 @@ def _is_protected_api_path(path: str) -> bool:
     return path == "/v1" or path.startswith("/v1/")
 
 
-def _resolve_client_ip(
-    request: Request,
-    *,
-    trust_proxy_headers: bool,
-    trusted_proxy_networks: tuple[IPv4Network | IPv6Network, ...] = (),
-) -> str | None:
-    return resolve_connection_client_ip(
-        request.headers,
-        request.client.host if request.client else None,
-        trust_proxy_headers=trust_proxy_headers,
-        trusted_proxy_networks=trusted_proxy_networks,
-    )
-
-
 def resolve_connection_client_ip(
     headers: Mapping[str, str],
     socket_ip: str | None,
@@ -106,10 +99,6 @@ def resolve_connection_client_ip(
             if resolved_from_chain is not None:
                 return resolved_from_chain
     return socket_ip
-
-
-def _parse_trusted_proxy_networks(cidrs: list[str]) -> tuple[IPv4Network | IPv6Network, ...]:
-    return tuple(ip_network(cidr, strict=False) for cidr in cidrs)
 
 
 def _resolve_client_ip_from_xff_chain(
@@ -133,24 +122,3 @@ def _resolve_client_ip_from_xff_chain(
             break
         resolved = previous_hop
     return resolved
-
-
-def _is_trusted_proxy_source(
-    host: str,
-    trusted_proxy_networks: tuple[IPv4Network | IPv6Network, ...],
-) -> bool:
-    if not trusted_proxy_networks:
-        return False
-    try:
-        source_ip = ip_address(host)
-    except ValueError:
-        return False
-    return any(source_ip in network for network in trusted_proxy_networks)
-
-
-def _is_valid_ip(value: str) -> bool:
-    try:
-        ip_address(value)
-    except ValueError:
-        return False
-    return True
