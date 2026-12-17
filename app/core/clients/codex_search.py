@@ -53,6 +53,7 @@ async def search_codex(
     wire_api: str = "codex",
     timeout_seconds: float,
     session: aiohttp.ClientSession | None = None,
+    codex_installation_id: str | None = None,
 ) -> CodexSearchResponse:
     if wire_api != "codex":
         raise ProxyResponseError(
@@ -72,6 +73,7 @@ async def search_codex(
         access_token,
         account_id,
         accept="application/json",
+        codex_installation_id=codex_installation_id,
     )
     payload_dict = payload.to_payload()
     effective_timeout = max(0.001, timeout_seconds)
@@ -81,7 +83,7 @@ async def search_codex(
         sock_read=effective_timeout,
     )
     client = session or get_http_client().session
-    proxy_url = None if session is not None else select_upstream_egress().proxy_url
+    proxy_url = None if session is not None else select_upstream_egress(account_id).proxy_url
     started_at = time.monotonic()
     status_code: int | None = None
     error_code: str | None = None

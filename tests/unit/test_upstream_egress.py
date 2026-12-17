@@ -216,7 +216,7 @@ async def test_stream_responses_uses_selected_proxy_url(monkeypatch: pytest.Monk
     monkeypatch.setattr(
         proxy_client_module,
         "select_upstream_egress",
-        lambda: EgressSelection(route="proxy", proxy_url="http://127.0.0.1:7890"),
+        lambda account_id: EgressSelection(route="proxy", proxy_url="http://127.0.0.1:7890"),
     )
     monkeypatch.setattr(
         proxy_client_module,

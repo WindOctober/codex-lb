@@ -153,7 +153,9 @@ class AuthManager:
             try:
                 result = await _REFRESH_SINGLEFLIGHT.run(
                     _refresh_singleflight_key(self._encryptor, account),
-                    lambda: _refresh_tokens_with_admission(refresh_token, acquire_refresh_admission),
+                    lambda: _refresh_tokens_with_admission(
+                        refresh_token, acquire_refresh_admission, account.chatgpt_account_id
+                    ),
                 )
             except RefreshError as exc:
                 account = await self._resolve_refresh_failure(
@@ -173,7 +175,9 @@ class AuthManager:
     ) -> Account:
         refresh_token = self._encryptor.decrypt(account.refresh_token_encrypted)
         try:
-            result = await self._refresh_tokens(refresh_token)
+            result = await _refresh_tokens_with_admission(
+                refresh_token, self._acquire_refresh_admission, account.chatgpt_account_id
+            )
         except RefreshError as exc:
             return await self._resolve_refresh_failure(
                 account,
@@ -228,9 +232,6 @@ class AuthManager:
         account.deactivation_reason = reason
         raise exc
 
-    async def _refresh_tokens(self, refresh_token: str) -> TokenRefreshResult:
-        return await _refresh_tokens_with_admission(refresh_token, self._acquire_refresh_admission)
-
     async def _ensure_chatgpt_account_id(self, account: Account) -> Account:
         if account.chatgpt_account_id:
             return account
@@ -262,12 +263,13 @@ class AuthManager:
 async def _refresh_tokens_with_admission(
     refresh_token: str,
     acquire_refresh_admission: Callable[[], Awaitable[RefreshAdmissionLeasePort]] | None,
+    account_id: str | None,
 ) -> TokenRefreshResult:
     refresh_lease: RefreshAdmissionLeasePort | None = None
     if acquire_refresh_admission is not None:
         refresh_lease = await acquire_refresh_admission()
     try:
-        return await refresh_access_token(refresh_token)
+        return await refresh_access_token(refresh_token, account_id=account_id)
     finally:
         if refresh_lease is not None:
             refresh_lease.release()

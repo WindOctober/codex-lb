@@ -73,7 +73,8 @@ class _DummyRepo:
 
 @pytest.mark.asyncio
 async def test_refresh_account_preserves_plan_type_when_missing(monkeypatch):
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
+        assert account_id == "upstream-id"
         return TokenRefreshResult(
             access_token="new-access",
             refresh_token="new-refresh",
@@ -88,6 +89,7 @@ async def test_refresh_account_preserves_plan_type_when_missing(monkeypatch):
     encryptor = TokenEncryptor()
     account = Account(
         id="acc_1",
+        chatgpt_account_id="upstream-id",
         email="user@example.com",
         plan_type="pro",
         access_token_encrypted=encryptor.encrypt("access-old"),
@@ -109,7 +111,7 @@ async def test_refresh_account_preserves_plan_type_when_missing(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_refresh_account_ignores_plan_type_from_token_refresh(monkeypatch):
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         return TokenRefreshResult(
             access_token="new-access",
             refresh_token="new-refresh",
@@ -149,7 +151,7 @@ async def test_ensure_fresh_singleflights_concurrent_refreshes(monkeypatch):
     release = asyncio.Event()
     refresh_calls = 0
 
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         nonlocal refresh_calls
         refresh_calls += 1
         started.set()
@@ -200,7 +202,7 @@ async def test_ensure_fresh_singleflights_mixed_deactivation_policies_per_waiter
     release = asyncio.Event()
     refresh_calls = 0
 
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         nonlocal refresh_calls
         refresh_calls += 1
         started.set()
@@ -260,7 +262,7 @@ async def test_ensure_fresh_singleflights_refresh_admission_for_same_account(mon
     refresh_calls = 0
     admission_calls = 0
 
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         nonlocal refresh_calls
         refresh_calls += 1
         started.set()
@@ -319,7 +321,7 @@ async def test_cancelled_singleflight_waiter_never_uses_closed_repository(monkey
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         started.set()
         await release.wait()
         return TokenRefreshResult(
@@ -372,7 +374,7 @@ async def test_cancelled_singleflight_waiter_never_uses_closed_repository(monkey
 async def test_ensure_fresh_reuses_recent_failure_without_reissuing_refresh(monkeypatch):
     refresh_calls = 0
 
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         nonlocal refresh_calls
         refresh_calls += 1
         raise RefreshError("invalid_grant", "refresh failed", False)
@@ -412,7 +414,7 @@ async def test_ensure_fresh_reuses_recent_failure_without_reissuing_refresh(monk
 async def test_ensure_fresh_does_not_reuse_failure_after_refresh_token_changes(monkeypatch):
     refresh_calls = 0
 
-    async def _fake_refresh(refresh_token: str) -> TokenRefreshResult:
+    async def _fake_refresh(refresh_token: str, *, account_id: str | None) -> TokenRefreshResult:
         nonlocal refresh_calls
         refresh_calls += 1
         raise RefreshError("invalid_grant", f"refresh failed for {refresh_token}", False)
@@ -454,7 +456,7 @@ async def test_ensure_fresh_does_not_reuse_failure_after_refresh_token_changes(m
 
 @pytest.mark.asyncio
 async def test_refresh_account_does_not_deactivate_when_repo_has_newer_refresh_token(monkeypatch):
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         raise RefreshError("invalid_grant", "refresh failed", True)
 
     monkeypatch.setattr(auth_manager_module, "refresh_access_token", _fake_refresh)
@@ -489,7 +491,7 @@ async def test_refresh_account_does_not_deactivate_when_repo_has_newer_refresh_t
 
 @pytest.mark.asyncio
 async def test_refresh_account_deactivates_when_repo_only_reencrypted_same_refresh_token(monkeypatch):
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         raise RefreshError("invalid_grant", "refresh failed", True)
 
     monkeypatch.setattr(auth_manager_module, "refresh_access_token", _fake_refresh)
@@ -525,7 +527,7 @@ async def test_refresh_account_deactivates_when_repo_only_reencrypted_same_refre
 
 @pytest.mark.asyncio
 async def test_refresh_account_can_probe_permanent_failure_without_deactivating(monkeypatch):
-    async def _fake_refresh(_: str) -> TokenRefreshResult:
+    async def _fake_refresh(_: str, *, account_id: str | None) -> TokenRefreshResult:
         raise RefreshError("refresh_token_reused", "refresh token reused", True)
 
     monkeypatch.setattr(auth_manager_module, "refresh_access_token", _fake_refresh)
@@ -555,3 +557,48 @@ async def test_refresh_account_can_probe_permanent_failure_without_deactivating(
     assert account.status == AccountStatus.ACTIVE
     assert account.deactivation_reason is None
     get_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refresh_access_token_honors_selected_upstream_egress(monkeypatch):
+    from app.core.auth import refresh as refresh_module
+    from app.core.egress import EgressSelection
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _FakeResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def json(self, content_type=None):
+            return {
+                "access_token": "acc-tok",
+                "refresh_token": "ref-tok",
+                "id_token": "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20ifQ.",
+            }
+
+    class _FakeSession:
+        def post(self, url, **kwargs):
+            captured_kwargs["url"] = url
+            captured_kwargs.update(kwargs)
+            return _FakeResponse()
+
+    monkeypatch.setattr(
+        refresh_module,
+        "get_http_client",
+        lambda: SimpleNamespace(session=_FakeSession()),
+    )
+    monkeypatch.setattr(
+        refresh_module,
+        "select_upstream_egress",
+        lambda account_id: EgressSelection(route="proxy", proxy_url="http://127.0.0.1:7897"),
+    )
+
+    result = await refresh_module.refresh_access_token("refresh-old")
+    assert result.access_token == "acc-tok"
+    assert captured_kwargs["proxy"] == "http://127.0.0.1:7897"

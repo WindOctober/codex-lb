@@ -21,7 +21,11 @@ from websockets.exceptions import (
 )
 from websockets.typing import Origin
 
-from app.core.clients.proxy import ProxyResponseError, filter_inbound_headers
+from app.core.clients.proxy import (
+    ProxyResponseError,
+    apply_codex_installation_headers,
+    filter_inbound_headers,
+)
 from app.core.clients.proxy import stream_responses as upstream_stream_responses
 from app.core.clients.upstream import build_responses_url
 from app.core.config.settings import get_settings
@@ -308,8 +312,11 @@ def _build_upstream_websocket_headers(
     inbound: dict[str, str],
     access_token: str,
     account_id: str | None,
+    *,
+    codex_installation_id: str | None = None,
 ) -> dict[str, str]:
-    headers = {key: value for key, value in inbound.items() if key.lower() != "cookie"}
+    filtered_inbound = {key: value for key, value in inbound.items() if key.lower() != "cookie"}
+    headers = apply_codex_installation_headers(filtered_inbound, codex_installation_id)
     lower_keys = {key.lower() for key in headers}
     if "x-request-id" not in lower_keys and "request-id" not in lower_keys:
         request_id = get_request_id()
@@ -360,12 +367,18 @@ async def connect_responses_websocket(
     wire_api: str = "codex",
     session: object | None = None,
     cleanup_tasks: set[asyncio.Task[None]] | None = None,
+    codex_installation_id: str | None = None,
 ) -> UpstreamResponsesWebSocket:
     settings = get_settings()
     upstream_base = (base_url or settings.upstream_base_url).rstrip("/")
     if wire_api != "codex":
         return HTTPResponsesWebSocket(
-            headers=_build_upstream_websocket_headers(headers, access_token, account_id),
+            headers=_build_upstream_websocket_headers(
+                headers,
+                access_token,
+                account_id,
+                codex_installation_id=codex_installation_id,
+            ),
             access_token=access_token,
             account_id=account_id,
             base_url=base_url,
@@ -373,11 +386,16 @@ async def connect_responses_websocket(
             cleanup_tasks=cleanup_tasks,
         )
     url = _responses_websocket_url(upstream_base, wire_api)
-    upstream_headers = _build_upstream_websocket_headers(headers, access_token, account_id)
+    upstream_headers = _build_upstream_websocket_headers(
+        headers,
+        access_token,
+        account_id,
+        codex_installation_id=codex_installation_id,
+    )
     origin = cast(Origin | None, _pop_header_case_insensitive(upstream_headers, "origin"))
     user_agent = _pop_header_case_insensitive(upstream_headers, "user-agent")
     _ = session
-    egress = select_upstream_egress()
+    egress = select_upstream_egress(account_id)
 
     try:
         response = await websocket_connect(

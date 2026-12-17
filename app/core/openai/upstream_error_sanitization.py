@@ -182,9 +182,13 @@ def _diagnostic_token(value: JsonValue) -> str:
     candidate = value.strip().lower()
     if not candidate:
         return "missing"
-    if _SAFE_DIAGNOSTIC_TOKEN.fullmatch(candidate) and _IPV4_DIAGNOSTIC_TOKEN.search(candidate) is None:
+    if (
+        _SAFE_DIAGNOSTIC_TOKEN.fullmatch(candidate)
+        and _IPV4_DIAGNOSTIC_TOKEN.search(candidate) is None
+        and not candidate.startswith(("sk-", "bearer:", "eyj"))
+    ):
         return candidate
-    digest = sha256(candidate.encode("utf-8")).hexdigest()
+    digest = sha256(candidate.encode("utf-8", errors="replace")).hexdigest()
     return f"sha256:{digest[:16]}"
 
 
@@ -204,7 +208,7 @@ def upstream_error_diagnostics(error: Mapping[str, JsonValue]) -> UpstreamErrorD
     normalized_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
     normalized_message = " ".join(raw_message.lower().split()) if isinstance(raw_message, str) else ""
     fingerprint_material = "\x1f".join((normalized_code, normalized_type, normalized_message))
-    fingerprint = sha256(fingerprint_material.encode("utf-8")).hexdigest()
+    fingerprint = sha256(fingerprint_material.encode("utf-8", errors="replace")).hexdigest()
     return UpstreamErrorDiagnostics(
         category=_upstream_error_category(
             code=normalized_code,

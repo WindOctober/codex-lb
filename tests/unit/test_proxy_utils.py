@@ -15217,7 +15217,7 @@ async def test_ensure_fresh_same_stale_account_joins_singleflight_before_refresh
     release = asyncio.Event()
     refresh_calls = 0
 
-    async def fake_refresh_access_token(_: str):
+    async def fake_refresh_access_token(_: str, *, account_id: str | None):
         nonlocal refresh_calls
         refresh_calls += 1
         started.set()

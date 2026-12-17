@@ -135,6 +135,7 @@ class Settings(BaseSettings):
     upstream_connect_timeout_seconds: float = 8.0
     upstream_compact_timeout_seconds: float | None = None
     upstream_websocket_trust_env: bool = False
+    account_proxy_ports: dict[str, Annotated[int, Field(strict=True, ge=1024, le=65535)]] = Field(default_factory=dict)
     upstream_egress_mode: Literal["direct", "proxy", "auto"] = "auto"
     upstream_proxy_url: str | None = None
     upstream_egress_probe_url: str = "https://api.openai.com/v1/models"
@@ -477,6 +478,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_upstream_egress_configuration(self) -> "Settings":
+        if any(not key or key.strip() != key for key in self.account_proxy_ports):
+            raise ValueError("account_proxy_ports requires exact, non-empty account IDs")
         if self.upstream_egress_mode == "proxy" and self.upstream_proxy_url is None:
             raise ValueError("upstream_egress_mode=proxy requires upstream_proxy_url")
         if self.upstream_proxy_url is not None:

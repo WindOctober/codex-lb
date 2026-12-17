@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 import aiohttp
 from aiohttp_retry import RetryClient
 
+from app.core.clients.response_timing import response_trace_config
 from app.core.config.settings import get_settings
 from app.core.types import JsonObject
 
@@ -19,6 +21,11 @@ class HttpClient:
 _http_client: HttpClient | None = None
 
 
+def _compact_json(value: object) -> bytes:
+    # Escape lone surrogates while preserving non-ASCII history as UTF-8.
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+
+
 async def init_http_client() -> HttpClient:
     global _http_client
     if _http_client is not None:
@@ -27,9 +34,13 @@ async def init_http_client() -> HttpClient:
     connector = aiohttp.TCPConnector(
         limit=settings.http_connector_limit,
         limit_per_host=settings.http_connector_limit_per_host,
+        keepalive_timeout=90,
+        ttl_dns_cache=300,
     )
     session = aiohttp.ClientSession(
         connector=connector,
+        json_serialize_bytes=_compact_json,
+        trace_configs=[response_trace_config()],
         timeout=aiohttp.ClientTimeout(total=None),
         trust_env=False,
     )

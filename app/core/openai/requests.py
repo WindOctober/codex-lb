@@ -504,7 +504,7 @@ class ResponsesRequest(BaseModel):
             cast(list[JsonValue], self.input)
         )
 
-    def to_payload(self) -> JsonObject:
+    def to_payload(self) -> MutableJsonObject:
         self.ensure_prompt_cache_model_compatibility()
         payload: MutableJsonObject = self.model_dump(mode="json", exclude_none=True)
         return _strip_unsupported_fields(payload)
@@ -587,7 +587,7 @@ class ResponsesCompactRequest(BaseModel):
             cast(list[JsonValue], self.input)
         )
 
-    def to_payload(self) -> JsonObject:
+    def to_payload(self) -> MutableJsonObject:
         self.ensure_prompt_cache_model_compatibility()
         payload: MutableJsonObject = self.model_dump(mode="json", exclude_none=True)
         return _strip_compact_unsupported_fields(payload)

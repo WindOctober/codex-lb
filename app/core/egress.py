@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass
+from statistics import median
 from typing import Literal
 
 import aiohttp
@@ -19,6 +21,7 @@ logger = logging.getLogger(__name__)
 class EgressSelection:
     route: EgressRoute
     proxy_url: str | None = None
+    pinned_port: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +51,12 @@ class UpstreamEgressRuntime:
         self._direct_success_streak = 0
         self._proxy_failure_streak = 0
         self._proxy_success_streak = 0
+        self._connections: dict[EgressRoute, deque[tuple[float, int]]] = {
+            "direct": deque(maxlen=9),
+            "proxy": deque(maxlen=9),
+        }
+        self._faster: EgressRoute | None = None
+        self._faster_streak = 0
         self._last_switch_at: float | None = None
         self._last_probe_at: float | None = None
         self._stop = asyncio.Event()
@@ -162,6 +171,25 @@ class UpstreamEgressRuntime:
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return False, _elapsed_ms(started_at)
 
+    def observe_connection(self, route: EgressRoute, milliseconds: int) -> None:
+        # Only cold connections are comparable. Never use generation time as a network signal.
+        self._connections[route].append((time.monotonic(), milliseconds))
+
+    def _recent_connect(self, route: EgressRoute, now: float) -> float | None:
+        samples = [ms for ts, ms in self._connections[route] if 0 <= now - ts <= 180]
+        return median(samples) if len(samples) >= 3 else None
+
+    def _faster_route(self, direct: int, proxy: int, now: float) -> EgressRoute | None:
+        direct_connect = self._recent_connect("direct", now)
+        proxy_connect = self._recent_connect("proxy", now)
+        direct_score, proxy_score = float(direct), float(proxy)
+        if direct_connect is not None and proxy_connect is not None:
+            direct_score = (direct + direct_connect) / 2
+            proxy_score = (proxy + proxy_connect) / 2
+        if abs(direct_score - proxy_score) < max(100, 0.2 * max(direct_score, proxy_score)):
+            return None
+        return "proxy" if proxy_score < direct_score else "direct"
+
     def _apply_probe_result(
         self,
         *,
@@ -195,6 +223,22 @@ class UpstreamEgressRuntime:
         if self._settings.upstream_egress_mode != "auto":
             return
 
+        paired = direct_ok and proxy_ok is True and self._settings.upstream_proxy_url is not None
+        faster = None
+        if paired and direct_latency_ms is not None and proxy_latency_ms is not None:
+            faster = self._faster_route(direct_latency_ms, proxy_latency_ms, now)
+        self._faster_streak = self._faster_streak + 1 if faster and faster == self._faster else int(faster is not None)
+        self._faster = faster
+        if paired and direct_latency_ms is not None and proxy_latency_ms is not None:
+            if (
+                faster
+                and faster != self._selected_route
+                and self._faster_streak >= self._settings.upstream_egress_recover_threshold
+                and self._cooldown_elapsed(now)
+            ):
+                self._switch(faster, now=now)
+            return
+
         if self._selected_route == "direct":
             if not self._settings.upstream_proxy_url or proxy_ok is not True:
                 return
@@ -208,6 +252,8 @@ class UpstreamEgressRuntime:
             return
 
         if self._selected_route == "proxy":
+            if proxy_ok is False and self._proxy_failure_streak < self._settings.upstream_egress_fail_threshold:
+                return
             if self._direct_success_streak < self._settings.upstream_egress_recover_threshold:
                 return
             if not self._cooldown_elapsed(now):
@@ -222,7 +268,18 @@ class UpstreamEgressRuntime:
     def _switch(self, route: EgressRoute, *, now: float) -> None:
         if route == self._selected_route:
             return
-        logger.warning("Switching upstream egress route from %s to %s", self._selected_route, route)
+        logger.warning(
+            "Switching upstream egress route from %s to %s reason=%s direct_probe_ms=%s proxy_probe_ms=%s "
+            "direct_connect_ms=%s proxy_connect_ms=%s",
+            self._selected_route,
+            route,
+            "latency" if self._faster else "health",
+            self._direct_latency_ms,
+            self._proxy_latency_ms,
+            self._recent_connect("direct", now),
+            self._recent_connect("proxy", now),
+        )
+        self._faster_streak = 0
         self._selected_route = route
         self._last_switch_at = now
 
@@ -255,11 +312,13 @@ def get_upstream_egress_runtime() -> UpstreamEgressRuntime | None:
     return _runtime
 
 
-def select_upstream_egress() -> EgressSelection:
+def select_upstream_egress(account_id: str | None = None) -> EgressSelection:
+    settings = get_settings()
+    if account_id and (port := settings.account_proxy_ports.get(account_id)) is not None:
+        return EgressSelection(route="proxy", proxy_url=f"http://127.0.0.1:{port}", pinned_port=port)
     runtime = _runtime
     if runtime is not None:
         return runtime.select()
-    settings = get_settings()
     if settings.upstream_egress_mode == "proxy":
         return EgressSelection(route="proxy", proxy_url=settings.upstream_proxy_url)
     return EgressSelection(route="direct")

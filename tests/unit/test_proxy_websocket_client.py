@@ -386,7 +386,7 @@ async def test_connect_responses_websocket_uses_selected_proxy_url(monkeypatch):
     monkeypatch.setattr(
         proxy_websocket_module,
         "select_upstream_egress",
-        lambda: SimpleNamespace(route="proxy", proxy_url="http://127.0.0.1:7890"),
+        lambda account_id: SimpleNamespace(route="proxy", proxy_url="http://127.0.0.1:7890"),
     )
     monkeypatch.setattr(
         proxy_websocket_module,

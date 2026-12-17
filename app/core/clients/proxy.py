@@ -33,10 +33,12 @@ from aiohttp.client_ws import DEFAULT_WS_CLIENT_TIMEOUT, WebSocketDataQueue
 from aiohttp.http_websocket import WS_KEY, WebSocketReader, WebSocketWriter
 from multidict import CIMultiDict
 
-from app.core.clients.http import get_http_client
+from app.core.clients.http import _compact_json, get_http_client
+from app.core.clients.response_diagnostics import ResponseDiagnostics
+from app.core.clients.response_timing import ResponseTiming, TimedJSONBody, elapsed
 from app.core.clients.upstream import build_compact_responses_url, build_responses_url
 from app.core.config.settings import Settings, get_settings
-from app.core.egress import select_upstream_egress
+from app.core.egress import get_upstream_egress_runtime, select_upstream_egress
 from app.core.errors import (
     OpenAIErrorDetail,
     OpenAIErrorEnvelope,
@@ -76,7 +78,10 @@ from app.core.resilience.circuit_breaker import (
 )
 from app.core.types import JsonObject, JsonValue
 from app.core.utils.request_id import get_request_id
-from app.core.utils.sse import format_sse_event
+from app.core.utils.sse import format_sse_event, parse_sse_data_json
+
+CODEX_INSTALLATION_ID_HEADER = "x-codex-installation-id"
+CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata"
 
 IGNORE_INBOUND_HEADERS = {
     "authorization",
@@ -86,6 +91,9 @@ IGNORE_INBOUND_HEADERS = {
     "forwarded",
     "x-real-ip",
     "true-client-ip",
+    CODEX_INSTALLATION_ID_HEADER,
+    "x-codex-lb-account",
+    "x-codex-lb-plan",
 }
 
 _ERROR_TYPE_CODE_MAP = {
@@ -292,6 +300,12 @@ class UpstreamWebSocketConnectTimeoutError(aiohttp.ConnectionTimeoutError):
     pass
 
 
+class _ResponseBodyOptions(TypedDict, total=False):
+    data: TimedJSONBody
+    trace_request_ctx: ResponseTiming
+    json: JsonObject
+
+
 @dataclass(slots=True)
 class _HTTPStreamDiagnostics:
     request_started_at: float
@@ -382,13 +396,86 @@ def filter_inbound_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in headers.items() if not _should_drop_inbound_header(key)}
 
 
+def _rewrite_turn_metadata_installation_id(value: JsonValue, codex_installation_id: str | None) -> JsonValue:
+    if not codex_installation_id or not isinstance(value, str):
+        return value
+    try:
+        metadata = json.loads(value)
+    except json.JSONDecodeError:
+        return value
+    if not isinstance(metadata, dict) or "installation_id" not in metadata:
+        return value
+    metadata["installation_id"] = codex_installation_id
+    return json.dumps(metadata, ensure_ascii=True, separators=(",", ":"))
+
+
+def apply_codex_installation_metadata(payload: dict[str, JsonValue], codex_installation_id: str | None) -> None:
+    raw_metadata = payload.get("client_metadata")
+    client_metadata: dict[str, JsonValue] = {}
+    if isinstance(raw_metadata, Mapping):
+        for key, value in cast(JsonObject, raw_metadata).items():
+            if not isinstance(key, str) or key.lower() == CODEX_INSTALLATION_ID_HEADER:
+                continue
+            client_metadata[key] = (
+                _rewrite_turn_metadata_installation_id(value, codex_installation_id)
+                if key.lower() == CODEX_TURN_METADATA_HEADER
+                else value
+            )
+    if codex_installation_id:
+        client_metadata[CODEX_INSTALLATION_ID_HEADER] = codex_installation_id
+    if client_metadata:
+        payload["client_metadata"] = client_metadata
+    else:
+        payload.pop("client_metadata", None)
+
+
+def apply_codex_installation_headers(
+    headers: Mapping[str, str],
+    codex_installation_id: str | None,
+) -> dict[str, str]:
+    """Strip standalone installation headers and normalize turn-metadata installation IDs."""
+    updated: dict[str, str] = {}
+    for key, value in headers.items():
+        lowered = key.lower()
+        if lowered == CODEX_INSTALLATION_ID_HEADER:
+            continue
+        if lowered == CODEX_TURN_METADATA_HEADER:
+            rewritten = _rewrite_turn_metadata_installation_id(value, codex_installation_id)
+            updated[key] = rewritten if isinstance(rewritten, str) else value
+            continue
+        updated[key] = value
+    return updated
+
+
+def stamp_response_create_text_installation_id(text_data: str, codex_installation_id: str | None) -> str:
+    """Stamp selected-account installation metadata onto a WebSocket response.create JSON frame."""
+    try:
+        payload = json.loads(text_data)
+    except json.JSONDecodeError:
+        return text_data
+    if not isinstance(payload, dict):
+        return text_data
+    if payload.get("type") != "response.create":
+        return text_data
+    before = payload.get("client_metadata")
+    before_serialized = json.dumps(before, ensure_ascii=True, separators=(",", ":")) if before is not None else None
+    apply_codex_installation_metadata(cast(dict[str, JsonValue], payload), codex_installation_id)
+    after = payload.get("client_metadata")
+    after_serialized = json.dumps(after, ensure_ascii=True, separators=(",", ":")) if after is not None else None
+    if before_serialized == after_serialized:
+        return text_data
+    return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+
+
 def _build_upstream_headers(
     inbound: Mapping[str, str],
     access_token: str,
     account_id: str | None,
     accept: str = "text/event-stream",
+    *,
+    codex_installation_id: str | None = None,
 ) -> dict[str, str]:
-    headers = dict(inbound)
+    headers = apply_codex_installation_headers(inbound, codex_installation_id)
     lower_keys = {key.lower() for key in headers}
     if "x-request-id" not in lower_keys and "request-id" not in lower_keys:
         request_id = get_request_id()
@@ -409,15 +496,18 @@ def _build_upstream_transcribe_headers(
     inbound: Mapping[str, str],
     access_token: str,
     account_id: str | None,
+    *,
+    codex_installation_id: str | None = None,
 ) -> dict[str, str]:
     # Minimal header set matching Codex CLI ``/transcribe`` fingerprint.
     # Omit Accept, x-request-id, and bulk-forwarded inbound headers to
     # avoid upstream WAF rejection.
+    normalized_inbound = apply_codex_installation_headers(inbound, codex_installation_id)
     headers: dict[str, str] = {}
     headers["Authorization"] = f"Bearer {access_token}"
     if account_id:
         headers["chatgpt-account-id"] = account_id
-    for key, value in inbound.items():
+    for key, value in normalized_inbound.items():
         lower = key.lower()
         if lower == "user-agent":
             headers[key] = value
@@ -430,6 +520,8 @@ def _build_upstream_websocket_headers(
     inbound: Mapping[str, str],
     access_token: str,
     account_id: str | None,
+    *,
+    codex_installation_id: str | None = None,
 ) -> dict[str, str]:
     connected_header_tokens: set[str] = set()
     for key, value in inbound.items():
@@ -439,7 +531,8 @@ def _build_upstream_websocket_headers(
             token.strip().lower() for token in value.split(",") if isinstance(value, str) and token.strip()
         )
     blocked_header_names = _HOP_BY_HOP_HEADER_NAMES | connected_header_tokens
-    headers = {key: value for key, value in inbound.items() if key.lower() not in blocked_header_names}
+    filtered_inbound = {key: value for key, value in inbound.items() if key.lower() not in blocked_header_names}
+    headers = apply_codex_installation_headers(filtered_inbound, codex_installation_id)
     lower_keys = {key.lower() for key in headers}
     if "x-request-id" not in lower_keys and "request-id" not in lower_keys:
         request_id = get_request_id()
@@ -576,7 +669,7 @@ def _maybe_log_upstream_request_start(
     url: str,
     headers: Mapping[str, str],
     method: str,
-    payload_summary: str,
+    payload_summary: str | JsonObject,
     payload_json: str | None = None,
 ) -> None:
     settings = get_settings()
@@ -597,7 +690,7 @@ def _maybe_log_upstream_request_start(
             target,
             account_id,
             header_keys,
-            payload_summary,
+            payload_summary if isinstance(payload_summary, str) else _summarize_json_payload(payload_summary),
         )
     if settings.log_upstream_request_payload and payload_json is not None:
         logger.info(
@@ -960,16 +1053,22 @@ def _maybe_log_http_stream_idle_timeout(
     )
 
 
-async def _error_event_from_response(resp: ErrorResponse) -> ResponseFailedEvent:
+async def _error_event_from_response(
+    resp: ErrorResponse, *, diagnostics: ResponseDiagnostics | None = None
+) -> ResponseFailedEvent:
     fallback_message = f"Upstream error: HTTP {resp.status}"
     if resp.reason:
         fallback_message += f" {resp.reason}"
     try:
         data = await resp.json(content_type=None)
     except Exception:
+        if diagnostics is not None:
+            diagnostics.reject(None)
         text = await resp.text()
         message = text.strip() or fallback_message
         return response_failed_event("upstream_error", message, response_id=get_request_id())
+    if diagnostics is not None:
+        diagnostics.reject(data)
 
     if isinstance(data, dict):
         error = parse_error_payload(data)
@@ -992,16 +1091,22 @@ async def _error_event_from_response(resp: ErrorResponse) -> ResponseFailedEvent
     return response_failed_event("upstream_error", fallback_message, response_id=get_request_id())
 
 
-async def _error_payload_from_response(resp: ErrorResponse) -> OpenAIErrorEnvelope:
+async def _error_payload_from_response(
+    resp: ErrorResponse, *, diagnostics: ResponseDiagnostics | None = None
+) -> OpenAIErrorEnvelope:
     fallback_message = f"Upstream error: HTTP {resp.status}"
     if resp.reason:
         fallback_message += f" {resp.reason}"
     try:
         data = await resp.json(content_type=None)
     except Exception:
+        if diagnostics is not None:
+            diagnostics.reject(None)
         text = await resp.text()
         message = text.strip() or fallback_message
         return openai_error("upstream_error", message)
+    if diagnostics is not None:
+        diagnostics.reject(data)
 
     if isinstance(data, dict):
         error = parse_error_payload(data)
@@ -1913,6 +2018,8 @@ async def stream_responses(
     upstream_stream_transport_override: str | None = None,
     cleanup_tasks: set[asyncio.Task[None]] | None = None,
     on_response_started: Callable[[], None] | None = None,
+    codex_installation_id: str | None = None,
+    diagnostics: ResponseDiagnostics | None = None,
 ) -> AsyncIterator[str]:
     settings = get_settings()
     upstream_base = (base_url or settings.upstream_base_url).rstrip("/")
@@ -1934,9 +2041,11 @@ async def stream_responses(
     error_code: str | None = None
     error_message: str | None = None
     client_session = session or get_http_client().session
-    egress = select_upstream_egress() if session is None else None
+    egress = select_upstream_egress(account_id) if session is None else None
     upstream_proxy_url = egress.proxy_url if egress is not None else None
     payload_dict = payload.to_payload()
+    if (wire_api or "codex") == "codex":
+        apply_codex_installation_metadata(payload_dict, codex_installation_id)
     if settings.image_inline_fetch_enabled:
         payload_dict = await _inline_input_image_urls(
             payload_dict,
@@ -1956,10 +2065,20 @@ async def stream_responses(
         has_image_generation_tool=_payload_uses_image_generation_tool(payload_dict),
     )
     if transport == "websocket":
-        upstream_headers = _build_upstream_websocket_headers(headers, access_token, account_id)
+        upstream_headers = _build_upstream_websocket_headers(
+            headers,
+            access_token,
+            account_id,
+            codex_installation_id=codex_installation_id,
+        )
         method = "GET"
     else:
-        upstream_headers = _build_upstream_headers(headers, access_token, account_id)
+        upstream_headers = _build_upstream_headers(
+            headers,
+            access_token,
+            account_id,
+            codex_installation_id=codex_installation_id,
+        )
         method = "POST"
     remaining_request_timeout = _remaining_total_timeout(
         request_total_timeout,
@@ -1974,6 +2093,9 @@ async def stream_responses(
     started_at = time.monotonic()
     http_stream_diagnostics = _HTTPStreamDiagnostics(request_started_at=started_at)
 
+    timing: ResponseTiming | None = None
+    outcome = diagnostics or ResponseDiagnostics.from_headers(headers)
+
     def terminal_response_id() -> str | None:
         return upstream_response_id or get_request_id()
 
@@ -1981,20 +2103,59 @@ async def stream_responses(
         current_headers: Mapping[str, str],
         current_timeout: aiohttp.ClientTimeout,
     ) -> AsyncIterator[str]:
-        nonlocal status_code, error_code, error_message, seen_terminal, upstream_response_id
+        nonlocal status_code, error_code, error_message, seen_terminal, upstream_response_id, timing
 
-        response_context = _service_circuit_breaker_context(
-            client_session.post(
-                url,
-                json=payload_dict,
-                headers=current_headers,
-                timeout=current_timeout,
-                **_aiohttp_proxy_kwargs(upstream_proxy_url),
-            ),
-            settings=settings,
-            account_id=account_id,
-        )
-        resp = await response_context.__aenter__()
+        encoded = _compact_json(payload_dict) if session is None else None
+        for attempt in (1, 2):
+            timing = ResponseTiming(
+                time.monotonic(),
+                egress.route if egress is not None else "custom",
+                pinned_port=egress.pinned_port if egress is not None else None,
+            )
+            body: _ResponseBodyOptions
+            if encoded is not None:
+                body = {"data": TimedJSONBody(encoded, timing), "trace_request_ctx": timing}
+            else:
+                body = {"json": payload_dict}
+            response_context = _service_circuit_breaker_context(
+                client_session.post(
+                    url,
+                    headers=current_headers,
+                    timeout=current_timeout,
+                    **body,
+                    **_aiohttp_proxy_kwargs(upstream_proxy_url),
+                ),
+                settings=settings,
+                account_id=account_id,
+            )
+            if attempt == 1:
+                outcome.started = timing.started
+            try:
+                resp = await response_context.__aenter__()
+                break
+            except aiohttp.ClientConnectorError as exc:
+                # A proxy CONNECT can succeed and then reset during TLS setup.
+                # Never replay a POST on an established or unobserved connection.
+                now = time.monotonic()
+                remaining = _remaining_total_timeout(request_total_timeout, pre_request_started_at, now)
+                if (
+                    attempt != 1
+                    or not timing.pinned_connect_pending()
+                    or not isinstance(exc.os_error, ConnectionResetError)
+                    or isinstance(exc, aiohttp.ClientSSLError)
+                    or (remaining is not None and remaining < 1.0)
+                ):
+                    raise
+                timing.report_connect_retry(now)
+                await asyncio.sleep(0.15)
+                remaining = _remaining_total_timeout(request_total_timeout, pre_request_started_at, time.monotonic())
+                if remaining is not None and remaining <= 0.001:
+                    raise
+                current_timeout = aiohttp.ClientTimeout(total=remaining, sock_connect=effective_connect_timeout)
+        assert timing is not None
+        timing.headers_received = time.monotonic()
+        response_headers = resp.headers if isinstance(resp, aiohttp.ClientResponse) else {}
+        outcome.received(resp.status, response_headers.get("x-request-id"), response_headers.get("cf-ray"))
         if on_response_started is not None:
             on_response_started()
         response_context_exit_owned = False
@@ -2029,12 +2190,23 @@ async def stream_responses(
 
         try:
             status_code = resp.status
+            runtime = get_upstream_egress_runtime()
+            connect_ms = elapsed(timing.connecting, timing.connected)
+            if (
+                runtime is not None
+                and egress is not None
+                and egress.pinned_port is None
+                and connect_ms is not None
+                and upstream_base == settings.upstream_base_url.rstrip("/")
+                and 200 <= resp.status < 300
+            ):
+                runtime.observe_connection(egress.route, connect_ms)
             if resp.status >= 400:
                 if raise_for_status:
-                    error_payload = await _error_payload_from_response(resp)
+                    error_payload = await _error_payload_from_response(resp, diagnostics=outcome)
                     error_code, error_message = _error_details_from_envelope(error_payload)
                     raise ProxyResponseError(resp.status, error_payload)
-                event = await _error_event_from_response(resp)
+                event = await _error_event_from_response(resp, diagnostics=outcome)
                 error_code, error_message = _error_details_from_failed_event(event)
                 yield format_sse_event(event)
                 return
@@ -2047,13 +2219,20 @@ async def stream_responses(
                 cleanup_tasks=cleanup_tasks,
                 on_chunk_detach=transfer_chunk_read_and_response_close,
             ):
+                if not timing.logged:
+                    timing.report(status_code, http_stream_diagnostics.first_chunk_at, time.monotonic())
                 event_block = _normalize_sse_event_block(event_block)
                 event = parse_sse_event(event_block)
                 if event:
                     http_stream_diagnostics.last_event_type = event.type
                     event_type = event.type
-                    if event.response is not None and event.response.id:
+                    if event.response is not None and event.response.id and event.response.id != upstream_response_id:
                         upstream_response_id = event.response.id
+                        outcome.response_id_seen(upstream_response_id)
+                    outcome.observe(
+                        event_type,
+                        parse_sse_data_json(event_block) if event_type in ("error", "response.failed") else None,
+                    )
                     if event_type in ("response.completed", "response.failed", "response.incomplete"):
                         seen_terminal = True
                 yield event_block
@@ -2068,7 +2247,7 @@ async def stream_responses(
         url=url,
         headers=upstream_headers,
         method=method,
-        payload_summary=_summarize_json_payload(payload_dict),
+        payload_summary=payload_dict,
         payload_json=json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":"))
         if settings.log_upstream_request_payload
         else None,
@@ -2136,7 +2315,12 @@ async def stream_responses(
                 )
 
                 transport = "http"
-                upstream_headers = _build_upstream_headers(headers, access_token, account_id)
+                upstream_headers = _build_upstream_headers(
+                    headers,
+                    access_token,
+                    account_id,
+                    codex_installation_id=codex_installation_id,
+                )
                 method = "POST"
                 remaining_request_timeout = _remaining_total_timeout(
                     request_total_timeout,
@@ -2154,7 +2338,7 @@ async def stream_responses(
                     url=url,
                     headers=upstream_headers,
                     method=method,
-                    payload_summary=_summarize_json_payload(payload_dict),
+                    payload_summary=payload_dict,
                     payload_json=json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":"))
                     if settings.log_upstream_request_payload
                     else None,
@@ -2257,6 +2441,9 @@ async def stream_responses(
                 ),
             )
     finally:
+        if timing is not None:
+            timing.report(status_code, http_stream_diagnostics.first_chunk_at, None)
+            outcome.close(error_code)
         _maybe_log_upstream_request_complete(
             kind="responses",
             url=url,
@@ -2367,6 +2554,7 @@ async def compact_responses(
     base_url: str | None = None,
     wire_api: str | None = None,
     session: aiohttp.ClientSession | None = None,
+    codex_installation_id: str | None = None,
 ) -> CompactResponsePayload:
     transport = _CompactCommandTransport(
         payload=payload,
@@ -2376,7 +2564,8 @@ async def compact_responses(
         base_url=base_url,
         wire_api=wire_api or "codex",
         session=session or get_http_client().session,
-        proxy_url=None if session is not None else select_upstream_egress().proxy_url,
+        proxy_url=None if session is not None else select_upstream_egress(account_id).proxy_url,
+        codex_installation_id=codex_installation_id,
     )
     return await transport.execute()
 
@@ -2395,6 +2584,7 @@ class _CompactCommandTransport:
     wire_api: str
     session: aiohttp.ClientSession
     proxy_url: str | None = None
+    codex_installation_id: str | None = None
 
     async def execute(self) -> CompactResponsePayload:
         settings = get_settings()
@@ -2405,11 +2595,13 @@ class _CompactCommandTransport:
             self.access_token,
             self.account_id,
             accept="application/json",
+            codex_installation_id=self.codex_installation_id,
         )
         pre_request_started_at = time.monotonic()
         compact_timeout_seconds = _effective_compact_total_timeout(settings.upstream_compact_timeout_seconds)
         effective_connect_timeout = _effective_compact_connect_timeout(settings.upstream_connect_timeout_seconds)
         payload_dict = self.payload.to_payload()
+        payload_dict.pop("client_metadata", None)
         if settings.image_inline_fetch_enabled:
             payload_dict = await _inline_input_image_urls(
                 payload_dict,
@@ -2450,7 +2642,7 @@ class _CompactCommandTransport:
             url=url,
             headers=upstream_headers,
             method="POST",
-            payload_summary=_summarize_json_payload(payload_dict),
+            payload_summary=payload_dict,
             payload_json=json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":"))
             if settings.log_upstream_request_payload
             else None,
@@ -2599,6 +2791,7 @@ async def transcribe_audio(
     account_id: str | None,
     base_url: str | None = None,
     session: aiohttp.ClientSession | None = None,
+    codex_installation_id: str | None = None,
 ) -> dict[str, JsonValue]:
     settings = get_settings()
     upstream_base = (base_url or settings.upstream_base_url).rstrip("/")
@@ -2607,6 +2800,7 @@ async def transcribe_audio(
         headers,
         access_token,
         account_id,
+        codex_installation_id=codex_installation_id,
     )
 
     effective_total_timeout = _effective_transcribe_total_timeout(
@@ -2637,7 +2831,7 @@ async def transcribe_audio(
         form.add_field("prompt", prompt)
 
     client_session = session or get_http_client().session
-    egress = select_upstream_egress() if session is None else None
+    egress = select_upstream_egress(account_id) if session is None else None
     upstream_proxy_url = egress.proxy_url if egress is not None else None
     started_at = time.monotonic()
     status_code: int | None = None

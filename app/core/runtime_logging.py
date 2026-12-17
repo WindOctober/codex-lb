@@ -113,6 +113,11 @@ def build_log_config() -> LogConfig:
     from app.core.config.settings import get_settings
 
     config = copy.deepcopy(LOGGING_CONFIG)
+    config["loggers"]["app.core.clients.response_timing"] = {
+        "handlers": ["default"],
+        "level": "INFO",
+        "propagate": False,
+    }
     formatters = config.setdefault("formatters", {})
     settings = get_settings()
 

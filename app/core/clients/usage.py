@@ -73,7 +73,7 @@ async def fetch_usage(
     retries = max_retries if max_retries is not None else settings.usage_fetch_max_retries
     headers = _usage_headers(access_token, account_id)
     retry_client = client or get_http_client().retry_client
-    egress = select_upstream_egress() if client is None else None
+    egress = select_upstream_egress(account_id) if client is None else None
     retry_options = _retry_options(retries + 1)
 
     try:
@@ -134,7 +134,7 @@ async def fetch_rate_limit_reset_credits(
     retries = max_retries if max_retries is not None else settings.usage_fetch_max_retries
     headers = _usage_headers(access_token, account_id)
     retry_client = client or get_http_client().retry_client
-    egress = select_upstream_egress() if client is None else None
+    egress = select_upstream_egress(account_id) if client is None else None
     retry_options = _retry_options(retries + 1)
 
     try:
@@ -198,7 +198,7 @@ async def consume_rate_limit_reset_credit(
     headers = _usage_headers(access_token, account_id)
     headers["Content-Type"] = "application/json"
     retry_client = client or get_http_client().retry_client
-    egress = select_upstream_egress() if client is None else None
+    egress = select_upstream_egress(account_id) if client is None else None
     retry_options = _retry_options(retries + 1)
 
     try:

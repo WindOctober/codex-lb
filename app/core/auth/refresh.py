@@ -4,6 +4,7 @@ import contextvars
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import TypedDict
 
 import aiohttp
 from pydantic import ValidationError
@@ -13,6 +14,7 @@ from app.core.auth.models import OAuthTokenPayload, oauth_error_code, oauth_erro
 from app.core.balancer import PERMANENT_FAILURE_CODES
 from app.core.clients.http import get_http_client, read_json_object_or_error
 from app.core.config.settings import get_settings
+from app.core.egress import select_upstream_egress
 from app.core.utils.request_id import get_request_id
 from app.core.utils.time import to_utc_naive, utcnow
 
@@ -56,9 +58,20 @@ def classify_refresh_error(code: str | None) -> bool:
     return code in PERMANENT_FAILURE_CODES
 
 
+class _EgressProxyOptions(TypedDict, total=False):
+    proxy: str
+
+
+def _egress_proxy_kwargs(proxy_url: str | None) -> _EgressProxyOptions:
+    if proxy_url is None:
+        return {}
+    return {"proxy": proxy_url}
+
+
 async def refresh_access_token(
     refresh_token: str,
     *,
+    account_id: str | None = None,
     session: aiohttp.ClientSession | None = None,
 ) -> TokenRefreshResult:
     settings = get_settings()
@@ -72,11 +85,18 @@ async def refresh_access_token(
     timeout = aiohttp.ClientTimeout(total=_effective_token_refresh_timeout(settings.token_refresh_timeout_seconds))
 
     client_session = session or get_http_client().session
+    egress = select_upstream_egress(account_id) if session is None else None
     headers: dict[str, str] = {}
     request_id = get_request_id()
     if request_id:
         headers["x-request-id"] = request_id
-    async with client_session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
+    async with client_session.post(
+        url,
+        json=payload,
+        headers=headers,
+        timeout=timeout,
+        **_egress_proxy_kwargs(egress.proxy_url if egress is not None else None),
+    ) as resp:
         data = await read_json_object_or_error(resp)
         try:
             payload_data = OAuthTokenPayload.model_validate(data)
