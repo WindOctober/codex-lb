@@ -23,9 +23,8 @@ def _normalized_window_expr():
 
 
 def _window_clause(window: str | None):
-    if not window or window == "primary":
-        return _normalized_window_expr() == "primary"
-    return UsageHistory.window == window
+    # Match idx_usage_window_account_latest for every window, including secondary.
+    return _normalized_window_expr() == (window or "primary")
 
 
 def _resolve_additional_quota_key(

@@ -4,15 +4,15 @@ import json
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import TokenEncryptor
 from app.core.utils.time import utcnow
-from app.db.models import Account, AccountStatus
+from app.db.models import Account, AccountStatus, UsageHistory
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
-from app.modules.usage.repository import UsageRepository
+from app.modules.usage.repository import UsageRepository, _window_clause
 
 pytestmark = pytest.mark.integration
 
@@ -213,3 +213,20 @@ async def test_latest_by_account_primary_query_plan_uses_normalized_window_index
     plan_json = json.dumps(plan)
     assert "idx_usage_window_account_latest" in plan_json or "idx_usage_window_account_time" in plan_json
     assert "Seq Scan" not in plan_json
+
+
+@pytest.mark.asyncio
+async def test_secondary_latest_matches_window_index_postgresql(db_setup):
+    async with SessionLocal() as session:
+        if _dialect_name(session) != "postgresql":
+            pytest.skip("PostgreSQL-only query plan test")
+        await session.execute(text("SET LOCAL enable_seqscan = off"))
+        stmt = (
+            select(UsageHistory.id)
+            .where(_window_clause("secondary"), UsageHistory.account_id == "acc1")
+            .order_by(UsageHistory.recorded_at.desc(), UsageHistory.id.desc())
+            .limit(1)
+        )
+        sql = stmt.compile(dialect=session.get_bind().dialect, compile_kwargs={"literal_binds": True})
+        plan = (await session.execute(text(f"EXPLAIN (FORMAT JSON) {sql}"))).scalar_one()
+        assert "idx_usage_window_account_latest" in json.dumps(plan)
