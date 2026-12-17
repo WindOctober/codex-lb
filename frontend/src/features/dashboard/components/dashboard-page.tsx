@@ -5,24 +5,30 @@ import { RefreshCw } from "lucide-react";
 
 import { AlertMessage } from "@/components/alert-message";
 import { useAccountMutations } from "@/features/accounts/hooks/use-accounts";
+import { getDashboardModels, getResetTrackers } from "@/features/dashboard/api";
 import { AccountCards } from "@/features/dashboard/components/account-cards";
 import { BridgeRuntimePanel } from "@/features/dashboard/components/bridge-runtime-panel";
 import { DashboardSkeleton } from "@/features/dashboard/components/dashboard-skeleton";
 import { OverviewTimeframeSelect } from "@/features/dashboard/components/filters/overview-timeframe-select";
 import { RequestFilters } from "@/features/dashboard/components/filters/request-filters";
+import { ModelCatalogCard } from "@/features/dashboard/components/model-catalog-card";
 import { RecentRequestsTable } from "@/features/dashboard/components/recent-requests-table";
+import { ResetTrackerCards } from "@/features/dashboard/components/reset-tracker-cards";
 import { StatsGrid } from "@/features/dashboard/components/stats-grid";
-import { UsageDonuts } from "@/features/dashboard/components/usage-donuts";
-import { useBridgeRuntime, useDashboard } from "@/features/dashboard/hooks/use-dashboard";
+import {
+  useBridgeRuntime,
+  useDashboard,
+  useDashboardModels,
+  useResetTrackers,
+} from "@/features/dashboard/hooks/use-dashboard";
 import { useRequestLogs } from "@/features/dashboard/hooks/use-request-logs";
-import { buildDashboardView } from "@/features/dashboard/utils";
+import { buildDashboardStats } from "@/features/dashboard/utils";
 import {
   DEFAULT_OVERVIEW_TIMEFRAME,
   parseOverviewTimeframe,
   type AccountSummary,
   type OverviewTimeframe,
 } from "@/features/dashboard/schemas";
-import { useThemeStore } from "@/hooks/use-theme";
 import { REQUEST_STATUS_LABELS } from "@/utils/constants";
 import { formatModelLabel, formatSlug } from "@/utils/formatters";
 
@@ -96,20 +102,47 @@ export function DashboardPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
-  const isDark = useThemeStore((s) => s.theme === "dark");
   const overviewTimeframe = useMemo(
     () => parseOverviewTimeframe(searchParams.get("overviewTimeframe")),
     [searchParams],
   );
   const dashboardQuery = useDashboard(overviewTimeframe);
   const bridgeRuntimeQuery = useBridgeRuntime();
+  const resetTrackersQuery = useResetTrackers();
+  const modelsQuery = useDashboardModels();
   const { filters, logsQuery, optionsQuery, updateFilters } = useRequestLogs();
   const { resumeMutation } = useAccountMutations();
 
-  const isRefreshing = dashboardQuery.isFetching || bridgeRuntimeQuery.isFetching || logsQuery.isFetching;
+  const isRefreshing =
+    dashboardQuery.isFetching ||
+    bridgeRuntimeQuery.isFetching ||
+    resetTrackersQuery.isFetching ||
+    modelsQuery.isFetching ||
+    logsQuery.isFetching;
+
+  const handleRefreshModels = useCallback(() => {
+    void queryClient.fetchQuery({
+      queryKey: ["dashboard", "models"],
+      queryFn: () => getDashboardModels(true),
+    });
+    void queryClient.invalidateQueries({ queryKey: ["accounts", "list"] });
+  }, [queryClient]);
 
   const handleRefresh = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    void queryClient.invalidateQueries({
+      predicate: (query) =>
+        query.queryKey[0] === "dashboard" &&
+        query.queryKey[1] !== "resetTrackers" &&
+        query.queryKey[1] !== "models",
+    });
+    void queryClient.fetchQuery({
+      queryKey: ["dashboard", "resetTrackers"],
+      queryFn: () => getResetTrackers(true),
+    });
+    void queryClient.fetchQuery({
+      queryKey: ["dashboard", "models"],
+      queryFn: () => getDashboardModels(true),
+    });
   }, [queryClient]);
 
   const handleOverviewTimeframeChange = useCallback(
@@ -152,12 +185,7 @@ export function DashboardPage() {
   }, [overview]);
   const logPage = logsQuery.data;
 
-  const view = useMemo(() => {
-    if (!overview || !logPage) {
-      return null;
-    }
-    return buildDashboardView(overview, logPage.requests, isDark);
-  }, [overview, logPage, isDark]);
+  const stats = useMemo(() => (overview ? buildDashboardStats(overview) : null), [overview]);
 
   const accountOptions = useMemo(() => {
     const entries = new Map<string, { label: string; isEmail: boolean }>();
@@ -230,22 +258,23 @@ export function DashboardPage() {
 
       {errorMessage ? <AlertMessage variant="error">{errorMessage}</AlertMessage> : null}
 
-      {!view ? (
+      {!stats || !logPage ? (
         <DashboardSkeleton />
       ) : (
         <>
-          <StatsGrid stats={view.stats} />
+          <StatsGrid stats={stats} />
 
-            <UsageDonuts
-              primaryItems={view.primaryUsageItems}
-              secondaryItems={view.secondaryUsageItems}
-              primaryTotal={overview?.summary.primaryWindow.capacityCredits ?? 0}
-              secondaryTotal={overview?.summary.secondaryWindow?.capacityCredits ?? 0}
-              primaryCenterValue={view.primaryTotal}
-              secondaryCenterValue={view.secondaryTotal}
-              safeLinePrimary={view.safeLinePrimary}
-              safeLineSecondary={view.safeLineSecondary}
-            />
+          <ResetTrackerCards
+            data={resetTrackersQuery.data}
+            isLoading={resetTrackersQuery.isLoading}
+          />
+
+          <ModelCatalogCard
+            data={modelsQuery.data}
+            isLoading={modelsQuery.isLoading}
+            isRefreshing={modelsQuery.isFetching}
+            onRefresh={handleRefreshModels}
+          />
 
           <section className="space-y-4">
             <div className="flex items-center gap-3">
@@ -293,12 +322,12 @@ export function DashboardPage() {
             />
             <div className="transition-opacity duration-200">
               <RecentRequestsTable
-                requests={view.requestLogs}
+                requests={logPage.requests}
                 accounts={overview?.accounts ?? []}
-                total={logPage?.total ?? 0}
+                total={logPage.total}
                 limit={filters.limit}
                 offset={filters.offset}
-                hasMore={logPage?.hasMore ?? false}
+                hasMore={logPage.hasMore}
                 onLimitChange={(limit) => updateFilters({ limit, offset: 0 })}
                 onOffsetChange={(offset) => updateFilters({ offset })}
               />

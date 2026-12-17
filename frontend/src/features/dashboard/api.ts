@@ -3,9 +3,11 @@ import { get } from "@/lib/api-client";
 import {
   BridgeRuntimeSchema,
   DEFAULT_OVERVIEW_TIMEFRAME,
+  DashboardModelCatalogResponseSchema,
   DashboardOverviewSchema,
   RequestLogFilterOptionsSchema,
   RequestLogsResponseSchema,
+  ResetTrackersResponseSchema,
   type OverviewTimeframe,
 } from "@/features/dashboard/schemas";
 
@@ -55,6 +57,16 @@ export function getBridgeRuntime(limit = 100) {
   const query = new URLSearchParams();
   query.set("limit", String(limit));
   return get(`${DASHBOARD_PATH}/bridge-runtime?${query.toString()}`, BridgeRuntimeSchema);
+}
+
+export function getResetTrackers(refresh = false) {
+  const suffix = refresh ? "?refresh=true" : "";
+  return get(`${DASHBOARD_PATH}/reset-trackers${suffix}`, ResetTrackersResponseSchema);
+}
+
+export function getDashboardModels(refresh = false) {
+  const suffix = refresh ? "?refresh=true" : "";
+  return get(`${DASHBOARD_PATH}/models${suffix}`, DashboardModelCatalogResponseSchema);
 }
 
 export function getRequestLogs(params: RequestLogsListFilters = {}) {

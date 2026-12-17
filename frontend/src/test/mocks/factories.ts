@@ -33,6 +33,7 @@ import type {
 	RequestLog,
 	RequestLogFilterOptions,
 	RequestLogsResponse,
+	ResetTrackersResponse,
 	OverviewTimeframe,
 } from "@/features/dashboard/schemas";
 import {
@@ -42,6 +43,7 @@ import {
 	RequestLogFilterOptionsSchema,
 	RequestLogSchema,
 	RequestLogsResponseSchema,
+	ResetTrackersResponseSchema,
 } from "@/features/dashboard/schemas";
 import type { DashboardSettings } from "@/features/settings/schemas";
 import { DashboardSettingsSchema } from "@/features/settings/schemas";
@@ -671,6 +673,91 @@ export function createApiKeyUsage7Day(
 		cachedInputTokens: 45_000,
 		totalRequests: 350,
 		totalCostUsd: 2.47,
+		...overrides,
+	});
+}
+
+export function createResetTrackersResponse(
+	overrides: Partial<ResetTrackersResponse> = {},
+): ResetTrackersResponse {
+	return ResetTrackersResponseSchema.parse({
+		fetchedAt: offsetIso(0),
+		codex: {
+			provider: "codex",
+			title: "Codex Resets",
+			siteUrl: "https://codex-resets.com/zh-CN",
+			status: "ok",
+			fetchedAt: offsetIso(0),
+			sourcesCheckedAt: offsetIso(0),
+			lastReset: {
+				at: offsetIso(-5 * 24 * 60),
+				resetType: "banked",
+				label: "备用重置额度",
+				summary: "可自行兑换的预存重置已上线",
+				author: "@thsottiaux",
+				sourceUrl: "https://x.com/thsottiaux/status/1",
+				lastRegularAt: offsetIso(-14 * 24 * 60),
+			},
+			upcoming: {
+				kind: "scheduled",
+				isAuthoritative: true,
+				signalLevel: "confirmed",
+				label: "官方已排期重置",
+				targetAt: offsetIso(8 * 60),
+				resetType: "regular",
+				windowNote: "官方预告排期时间上限",
+				summary: "全球重置明天大约 4pm PST。我们又回来了",
+				sourceUrl: "https://x.com/thsottiaux/status/2",
+			},
+			secondaryClock: null,
+			stats: {
+				totalResets: 74,
+				avgIntervalDays: 6.0,
+				longestWaitDays: 67.7,
+				pacePerMonth: 5.07,
+			},
+			error: null,
+		},
+		gemini: {
+			provider: "gemini",
+			title: "Gemini & Antigravity Resets",
+			siteUrl: "https://resetgemini.com/",
+			status: "ok",
+			fetchedAt: offsetIso(0),
+			sourcesCheckedAt: offsetIso(-15),
+			lastReset: {
+				at: offsetIso(-10 * 60),
+				resetType: "full",
+				label: "全量重置 · 全套餐",
+				summary: "Resetting Gemini quota on AGY for all users",
+				author: "@_mohansolo",
+				sourceUrl: "https://x.com/_mohansolo/status/3",
+				lastRegularAt: null,
+			},
+			upcoming: {
+				kind: "historical_cadence",
+				isAuthoritative: false,
+				signalLevel: "reference",
+				label: "无固定排期 · 历史均值推算",
+				targetAt: offsetIso(11 * 24 * 60),
+				resetType: "full",
+				windowNote: "历史平均间隔 11.4 天，月均 2.8 次",
+				summary: "Antigravity 全量重置由 Google 团队在模型发布、扩容或异常恢复时于 X 临时公告",
+				sourceUrl: null,
+			},
+			secondaryClock: {
+				label: "AI Studio / Gemini API 每日 RPD 重置",
+				scheduleRule: "每日 00:00 PT (America/Los_Angeles)",
+				nextResetAt: offsetIso(6 * 60),
+			},
+			stats: {
+				totalResets: 18,
+				avgIntervalDays: 11.4,
+				longestWaitDays: 44.0,
+				pacePerMonth: 2.82,
+			},
+			error: null,
+		},
 		...overrides,
 	});
 }

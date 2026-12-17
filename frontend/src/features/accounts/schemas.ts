@@ -98,6 +98,15 @@ export const AccountQualitySchema = z.object({
 
 export type AccountQuality = z.infer<typeof AccountQualitySchema>;
 
+export const AccountAvailableModelSchema = z.object({
+  slug: z.string(),
+  displayName: z.string(),
+  visibility: z.string().default("list"),
+  serviceTiers: z.array(z.string()).default([]),
+});
+
+export type AccountAvailableModel = z.infer<typeof AccountAvailableModelSchema>;
+
 export const AccountSummarySchema = z.object({
   quality: AccountQualitySchema.nullable().optional(),
   accountId: z.string(),
@@ -124,6 +133,8 @@ export const AccountSummarySchema = z.object({
   auth: AccountAuthSchema.nullable().optional(),
   additionalQuotas: z.array(AccountAdditionalQuotaSchema).default([]),
   availability: AccountAvailabilityBreakdownSchema.nullable().optional(),
+  availableModels: z.array(AccountAvailableModelSchema).optional(),
+  modelsRefreshedAt: z.string().datetime({ offset: true }).nullable().optional(),
 });
 
 export const AccountTrendsResponseSchema = z.object({

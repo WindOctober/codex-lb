@@ -278,6 +278,86 @@ export const FilterStateSchema = z.object({
   offset: z.number().int().nonnegative(),
 });
 
+export const ResetLastEventSchema = z.object({
+  at: z.string().datetime({ offset: true }),
+  resetType: z.enum(["regular", "banked", "full"]),
+  label: z.string(),
+  summary: z.string().nullable().optional().default(null),
+  author: z.string().nullable().optional().default(null),
+  sourceUrl: z.string().nullable().optional().default(null),
+  lastRegularAt: z.string().datetime({ offset: true }).nullable().optional().default(null),
+});
+
+export const ResetUpcomingEstimateSchema = z.object({
+  kind: z.enum(["scheduled", "watch", "historical_cadence"]),
+  isAuthoritative: z.boolean(),
+  signalLevel: z.enum(["confirmed", "strong", "elevated", "reference"]),
+  label: z.string(),
+  targetAt: z.string().datetime({ offset: true }).nullable().optional().default(null),
+  resetType: z.enum(["regular", "banked", "full"]).nullable().optional().default(null),
+  windowNote: z.string().nullable().optional().default(null),
+  summary: z.string().nullable().optional().default(null),
+  sourceUrl: z.string().nullable().optional().default(null),
+});
+
+export const ResetSecondaryClockSchema = z.object({
+  label: z.string(),
+  scheduleRule: z.string(),
+  nextResetAt: z.string().datetime({ offset: true }),
+});
+
+export const ResetTrackerStatsSchema = z.object({
+  totalResets: z.number().int().nonnegative().nullable().optional().default(null),
+  avgIntervalDays: z.number().nullable().optional().default(null),
+  longestWaitDays: z.number().nullable().optional().default(null),
+  pacePerMonth: z.number().nullable().optional().default(null),
+});
+
+export const ResetTrackerItemSchema = z.object({
+  provider: z.enum(["codex", "gemini"]),
+  title: z.string(),
+  siteUrl: z.string(),
+  status: z.enum(["ok", "stale", "error"]),
+  fetchedAt: z.string().datetime({ offset: true }),
+  sourcesCheckedAt: z.string().datetime({ offset: true }).nullable().optional().default(null),
+  lastReset: ResetLastEventSchema.nullable().optional().default(null),
+  upcoming: ResetUpcomingEstimateSchema.nullable().optional().default(null),
+  secondaryClock: ResetSecondaryClockSchema.nullable().optional().default(null),
+  stats: ResetTrackerStatsSchema,
+  error: z.string().nullable().optional().default(null),
+});
+
+export const ResetTrackersResponseSchema = z.object({
+  fetchedAt: z.string().datetime({ offset: true }),
+  codex: ResetTrackerItemSchema,
+  gemini: ResetTrackerItemSchema,
+});
+
+export const DashboardDiscoveredModelSchema = z.object({
+  slug: z.string(),
+  displayName: z.string(),
+  visibility: z.string().default("list"),
+  priority: z.number().int().default(0),
+  serviceTiers: z.array(z.string()).default([]),
+  minimalClientVersion: z.string().nullable().optional().default(null),
+  contextWindow: z.number().int().default(0),
+  firstSeenAt: z.string().datetime({ offset: true }).nullable().optional().default(null),
+  lastSeenAt: z.string().datetime({ offset: true }).nullable().optional().default(null),
+  isNew: z.boolean().default(false),
+  accountIds: z.array(z.string()).default([]),
+  accountEmails: z.array(z.string()).default([]),
+  plans: z.array(z.string()).default([]),
+});
+
+export const DashboardModelCatalogResponseSchema = z.object({
+  refreshedAt: z.string().datetime({ offset: true }).nullable().optional().default(null),
+  clientVersion: z.string().nullable().optional().default(null),
+  autoRefreshEnabled: z.boolean().default(true),
+  refreshIntervalSeconds: z.number().int().default(300),
+  newModelCount: z.number().int().default(0),
+  models: z.array(DashboardDiscoveredModelSchema).default([]),
+});
+
 export type DashboardMetrics = z.infer<typeof DashboardMetricsSchema>;
 export type DashboardOverview = z.infer<typeof DashboardOverviewSchema>;
 export type DashboardOverviewTimeframe = z.infer<typeof DashboardOverviewTimeframeSchema>;
@@ -296,3 +376,11 @@ export type BridgeRuntimeShardFamily = z.infer<typeof BridgeRuntimeShardFamilySc
 export type BridgeRuntimeSession = z.infer<typeof BridgeRuntimeSessionSchema>;
 export type FilterState = z.infer<typeof FilterStateSchema>;
 export type Depletion = z.infer<typeof DepletionSchema>;
+export type ResetLastEvent = z.infer<typeof ResetLastEventSchema>;
+export type ResetUpcomingEstimate = z.infer<typeof ResetUpcomingEstimateSchema>;
+export type ResetSecondaryClock = z.infer<typeof ResetSecondaryClockSchema>;
+export type ResetTrackerStats = z.infer<typeof ResetTrackerStatsSchema>;
+export type ResetTrackerItem = z.infer<typeof ResetTrackerItemSchema>;
+export type ResetTrackersResponse = z.infer<typeof ResetTrackersResponseSchema>;
+export type DashboardDiscoveredModel = z.infer<typeof DashboardDiscoveredModelSchema>;
+export type DashboardModelCatalogResponse = z.infer<typeof DashboardModelCatalogResponseSchema>;

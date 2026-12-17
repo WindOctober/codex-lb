@@ -25,6 +25,8 @@ const EXPECTED_ENDPOINTS = [
   // dashboard
   "GET /api/dashboard/overview",
   "GET /api/dashboard/bridge-runtime",
+  "GET /api/dashboard/reset-trackers",
+  "GET /api/dashboard/models",
   "GET /api/request-logs",
   "GET /api/request-logs/options",
   // accounts

@@ -25,6 +25,7 @@ import {
   createOauthStatusResponse,
   createRequestLogFilterOptions,
   createRequestLogsResponse,
+  createResetTrackersResponse,
   type DashboardSettings,
 } from "@/test/mocks/factories";
 
@@ -324,6 +325,52 @@ export const handlers = [
 
   http.get("/api/dashboard/bridge-runtime", () => {
     return HttpResponse.json(createBridgeRuntime());
+  }),
+
+  http.get("/api/dashboard/reset-trackers", () => {
+    return HttpResponse.json(createResetTrackersResponse());
+  }),
+
+  http.get("/api/dashboard/models", () => {
+    return HttpResponse.json({
+      refreshedAt: "2026-12-12T01:00:00Z",
+      clientVersion: "0.177.1",
+      autoRefreshEnabled: true,
+      refreshIntervalSeconds: 300,
+      newModelCount: 1,
+      models: [
+        {
+          slug: "gpt-6.3-nova",
+          displayName: "GPT-6.3-Nova",
+          visibility: "list",
+          priority: 0,
+          serviceTiers: ["fast", "ultrafast"],
+          minimalClientVersion: "0.170.0",
+          contextWindow: 272000,
+          firstSeenAt: "2026-12-12T01:00:00Z",
+          lastSeenAt: "2026-12-12T01:00:00Z",
+          isNew: true,
+          accountIds: ["acc-primary"],
+          accountEmails: ["primary@example.com"],
+          plans: ["promax"],
+        },
+        {
+          slug: "gpt-6.2-astra",
+          displayName: "GPT-6.2-Astra",
+          visibility: "list",
+          priority: 1,
+          serviceTiers: ["fast", "ultrafast"],
+          minimalClientVersion: "0.166.0",
+          contextWindow: 272000,
+          firstSeenAt: "2026-12-11T00:00:00Z",
+          lastSeenAt: "2026-12-12T01:00:00Z",
+          isNew: false,
+          accountIds: ["acc-primary"],
+          accountEmails: ["primary@example.com"],
+          plans: ["promax", "pro"],
+        },
+      ],
+    });
   }),
 
   http.get("/api/request-logs", ({ request }) => {

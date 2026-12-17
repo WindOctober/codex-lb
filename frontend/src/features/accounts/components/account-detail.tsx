@@ -5,6 +5,7 @@ import { KycAccountName } from "@/components/kyc-account-name";
 import { Button } from "@/components/ui/button";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { AccountActions } from "@/features/accounts/components/account-actions";
+import { AccountModelsPanel } from "@/features/accounts/components/account-models-panel";
 import { AccountProMaxBanner } from "@/features/accounts/components/account-promax-banner";
 import { AccountRoutingPanel } from "@/features/accounts/components/account-routing-panel";
 import { AccountSubscriptionPanel } from "@/features/accounts/components/account-subscription-panel";
@@ -162,6 +163,7 @@ export function AccountDetail({
         kycEnabled={account.kycEnabled}
       />
       <AccountUsagePanel account={account} trends={trends} />
+      <AccountModelsPanel account={account} />
       <AccountRoutingPanel
         key={`${account.accountId}:${account.configuredPriority ?? 0}:${(account.groups ?? []).join(",")}`}
         account={account}
