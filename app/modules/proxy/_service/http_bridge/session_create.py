@@ -167,11 +167,12 @@ class _HTTPBridgeSessionCreateMixin:
         preferred_account_id: str | None = None,
         require_preferred_account: bool = False,
         request_deadline_at: float | None = None,
+        request_service_tier: str | None = None,
     ) -> _HTTPBridgeSession:
         request_state = _WebSocketRequestState(
             request_id=f"http_bridge_connect_{uuid4().hex}",
             model=request_model,
-            service_tier=None,
+            service_tier=request_service_tier,
             reasoning_effort=None,
             api_key_reservation=None,
             started_at=time.monotonic(),
@@ -217,6 +218,7 @@ class _HTTPBridgeSessionCreateMixin:
                 prefer_earlier_reset_accounts=settings.prefer_earlier_reset_accounts,
                 routing_strategy=_routing_strategy(settings),
                 model=request_model,
+                service_tier=request_service_tier,
                 exclude_account_ids=excluded_account_ids,
                 preferred_account_id=preferred_candidate_id,
                 required_upstream_wire_api=affinity.required_upstream_wire_api,

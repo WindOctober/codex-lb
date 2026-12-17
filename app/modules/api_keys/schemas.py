@@ -35,7 +35,10 @@ class ApiKeyCreateRequest(DashboardModel):
     allowed_models: list[str] | None = None
     enforced_model: str | None = Field(default=None, min_length=1)
     enforced_reasoning_effort: str | None = Field(default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh)$")
-    enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|fast)$")
+    enforced_service_tier: str | None = Field(
+        default=None,
+        pattern=r"(?i)^(auto|default|priority|flex|fast|ultrafast)$",
+    )
     kyc_only: bool = False
     codex_risk_routing_mode: CodexRiskRoutingMode = CodexRiskRoutingMode.CLASSIFY_ONCE
     allowed_groups: list[str] | None = None
@@ -50,7 +53,10 @@ class ApiKeyUpdateRequest(DashboardModel):
     allowed_models: list[str] | None = None
     enforced_model: str | None = Field(default=None, min_length=1)
     enforced_reasoning_effort: str | None = Field(default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh)$")
-    enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|fast)$")
+    enforced_service_tier: str | None = Field(
+        default=None,
+        pattern=r"(?i)^(auto|default|priority|flex|fast|ultrafast)$",
+    )
     kyc_only: bool | None = None
     codex_risk_routing_mode: CodexRiskRoutingMode | None = None
     allowed_groups: list[str] | None = None

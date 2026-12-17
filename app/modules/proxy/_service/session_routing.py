@@ -71,6 +71,7 @@ from app.modules.proxy._service.upstream_account import (
     _account_upstream_wire_api,
     _freeze_account_snapshot,
     _upstream_account_header_value,
+    effective_scoped_account_ids,
 )
 from app.modules.proxy.account_concurrency import AccountModelConcurrencyLease
 from app.modules.proxy.load_balancer import AccountSelection, KycRequirement, LoadBalancer
@@ -845,11 +846,7 @@ class _CodexSessionRoutingMixin:
         model: str,
         required_upstream_wire_api: str | None,
     ) -> bool:
-        scoped_account_ids = (
-            set(api_key.assigned_account_ids)
-            if api_key is not None and api_key.account_assignment_scope_enabled
-            else None
-        )
+        scoped_account_ids = effective_scoped_account_ids(api_key)
         allowed_groups = set(api_key.allowed_groups) if api_key is not None and api_key.allowed_groups else None
         try:
             return not await self._load_balancer.has_structurally_eligible_non_kyc_account(
@@ -1290,7 +1287,10 @@ def _classifier_account_is_currently_eligible(account: Account, model: str) -> b
         if not is_json_list(supported_models):
             return False
         return any(isinstance(candidate, str) and candidate.strip() == model for candidate in supported_models)
-    allowed_plans = get_model_registry().plan_types_for_model(model)
+    registry = get_model_registry()
+    if registry.get_account_models(account.id) is not None:
+        return bool(registry.account_supports_model(account.id, account.plan_type, model))
+    allowed_plans = registry.plan_types_for_model(model)
     return allowed_plans is not None and account.plan_type in allowed_plans
 
 

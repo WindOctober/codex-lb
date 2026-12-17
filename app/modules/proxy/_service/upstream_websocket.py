@@ -11,6 +11,7 @@ from app.db.models import Account
 from app.modules.proxy._service.budget import _raise_proxy_budget_exhausted
 from app.modules.proxy._service.support import _await_operation_before_hard_timeout
 from app.modules.proxy._service.upstream_account import (
+    _account_codex_installation_id,
     _account_upstream_base_url,
     _account_upstream_wire_api,
     _upstream_account_header_value,
@@ -40,6 +41,7 @@ class _UpstreamWebSocketRuntimeService(Protocol):
         base_url: str | None,
         wire_api: str,
         cleanup_tasks: set[asyncio.Task[None]],
+        codex_installation_id: str | None = None,
     ) -> UpstreamResponsesWebSocket: ...
 
 
@@ -102,6 +104,7 @@ class _UpstreamWebSocketRuntimeMixin:
                 base_url=_account_upstream_base_url(account),
                 wire_api=_account_upstream_wire_api(account),
                 cleanup_tasks=self._proxy_cleanup_tasks,
+                codex_installation_id=_account_codex_installation_id(account),
             )
         finally:
             connect_lease.release()

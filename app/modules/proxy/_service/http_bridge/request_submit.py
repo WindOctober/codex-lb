@@ -15,7 +15,7 @@ from fastapi import WebSocket
 from app.core.auth.refresh import RefreshError
 from app.core.balancer import failover_decision
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
-from app.core.clients.proxy import ProxyResponseError
+from app.core.clients.proxy import ProxyResponseError, stamp_response_create_text_installation_id
 from app.core.clients.proxy_websocket import UpstreamResponsesWebSocket
 from app.core.config.settings import Settings
 from app.core.errors import openai_error
@@ -65,6 +65,7 @@ from app.modules.proxy._service.support import (
     _WebSocketRequestState,
     _WebSocketUpstreamControl,
 )
+from app.modules.proxy._service.upstream_account import _account_codex_installation_id
 from app.modules.proxy._service.websocket.events import (
     _http_error_status_from_payload,
     _pop_terminal_websocket_request_state,
@@ -544,6 +545,10 @@ class _HTTPBridgeRequestSubmitMixin:
                 session.account,
                 api_key=request_state.api_key,
             )
+            text_data = stamp_response_create_text_installation_id(
+                text_data,
+                _account_codex_installation_id(session.account),
+            )
             if forwarded_service_tier is not None:
                 request_state.service_tier = forwarded_service_tier
                 request_state.requested_service_tier = forwarded_service_tier
@@ -579,6 +584,10 @@ class _HTTPBridgeRequestSubmitMixin:
                                 request_state.fresh_upstream_request_text,
                                 session.account,
                                 api_key=request_state.api_key,
+                            )
+                            text_data = stamp_response_create_text_installation_id(
+                                text_data,
+                                _account_codex_installation_id(session.account),
                             )
                             request_state.previous_response_id = None
                             request_state.proxy_injected_previous_response_id = False
@@ -999,6 +1008,7 @@ class _HTTPBridgeRequestSubmitMixin:
             runtime_settings,
         )
         retry_text_data = text_data
+        using_fresh_full_resend = False
         if request_state.previous_response_id is not None and send_request:
             if (
                 not request_state.proxy_injected_previous_response_id
@@ -1007,6 +1017,7 @@ class _HTTPBridgeRequestSubmitMixin:
             ):
                 return False
             retry_text_data = request_state.fresh_upstream_request_text
+            using_fresh_full_resend = True
         original_response_id = request_state.response_id
         original_awaiting_response_created = request_state.awaiting_response_created
         _log_http_bridge_event(
@@ -1051,6 +1062,10 @@ class _HTTPBridgeRequestSubmitMixin:
                         session.account,
                         api_key=request_state.api_key,
                     )
+                    retry_text_data = stamp_response_create_text_installation_id(
+                        retry_text_data,
+                        _account_codex_installation_id(session.account),
+                    )
                     if forwarded_service_tier is not None:
                         request_state.service_tier = forwarded_service_tier
                         request_state.requested_service_tier = forwarded_service_tier
@@ -1064,7 +1079,7 @@ class _HTTPBridgeRequestSubmitMixin:
                         default_budget_seconds=request_budget_seconds,
                     )
                     _ensure_request_budget_remaining(request_state, request_budget_seconds)
-                    if retry_text_data != text_data:
+                    if using_fresh_full_resend:
                         request_state.previous_response_id = None
                         request_state.proxy_injected_previous_response_id = False
                         request_state.request_text = retry_text_data
@@ -1318,6 +1333,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 prefer_earlier_reset_accounts=settings.prefer_earlier_reset_accounts,
                 routing_strategy=_routing_strategy(settings),
                 model=session.request_model,
+                service_tier=request_state.service_tier,
                 exclude_account_ids=excluded_account_ids,
                 preferred_account_id=preferred_candidate_id,
                 held_http_bridge_session_account_id=session.account.id,
@@ -1751,6 +1767,10 @@ class _HTTPBridgeRequestSubmitMixin:
                         request_text,
                         session.account,
                         api_key=request_state.api_key,
+                    )
+                    request_text = stamp_response_create_text_installation_id(
+                        request_text,
+                        _account_codex_installation_id(session.account),
                     )
                     if forwarded_service_tier is not None:
                         request_state.service_tier = forwarded_service_tier

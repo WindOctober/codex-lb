@@ -17,6 +17,8 @@ from app.modules.proxy import api as proxy_api
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP_MODEL_SLUGS = {
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
     "gpt-6.1-sol",
     "gpt-6-sol",
     "gpt-6-astra",
@@ -321,6 +323,16 @@ async def test_backend_codex_models_uses_bootstrap_models_when_registry_not_popu
     data_ids = {item["id"] for item in payload["data"]}
     assert data_ids == BOOTSTRAP_MODEL_SLUGS - {"codex-auto-review"}
     assert "gpt-5.6-sol" in slugs
+    assert all(item["experimental_supported_tools"] == [] for item in payload["models"])
+
+
+@pytest.mark.asyncio
+async def test_codex_catalog_preserves_upstream_experimental_tools(async_client):
+    model = _make_upstream_model("tool-model", raw={"experimental_supported_tools": ["test_tool"]})
+    await get_model_registry().update({"pro": [model]})
+    response = await async_client.get("/backend-api/codex/models")
+    assert response.status_code == 200
+    assert response.json()["models"][0]["experimental_supported_tools"] == ["test_tool"]
 
 
 @pytest.mark.asyncio
@@ -389,7 +401,7 @@ async def test_model_context_window_no_override(async_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_slug", ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol"])
+@pytest.mark.parametrize("model_slug", ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"])
 async def test_astra_bootstrap_discovery_and_key_filtering(async_client, model_slug):
     registry = get_model_registry()
     registry._snapshot = None
@@ -436,3 +448,113 @@ async def test_astra_bootstrap_discovery_and_key_filtering(async_client, model_s
         assert response.status_code == 200
         assert "gpt-6-astra" not in {model[identity] for model in response.json()[field]}
         assert model_slug not in {model[identity] for model in response.json()[field]}
+
+
+@pytest.mark.asyncio
+async def test_codex_models_respects_account_header_and_dashboard_models_endpoint(
+    async_client: AsyncClient,
+) -> None:
+    from app.core.openai.model_catalog_repository import ModelCatalogRepository
+
+    now = utcnow()
+    async with SessionLocal() as session:
+        session.add_all(
+            [
+                Account(
+                    id="acct-promax-1",
+                    email="promax.user@example.com",
+                    plan_type="promax",
+                    access_token_encrypted=b"enc",
+                    refresh_token_encrypted=b"enc",
+                    id_token_encrypted=b"enc",
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                ),
+                Account(
+                    id="acct-pro-1",
+                    email="pro.user@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=b"enc",
+                    refresh_token_encrypted=b"enc",
+                    id_token_encrypted=b"enc",
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                ),
+            ]
+        )
+        await session.commit()
+
+    promax_astra = _make_upstream_model(
+        "gpt-6.2-astra",
+        raw={"visibility": "list", "additional_speed_tiers": ["fast", "ultrafast"]},
+    )
+    pro_astra = _make_upstream_model(
+        "gpt-6.2-astra",
+        raw={"visibility": "list", "additional_speed_tiers": ["fast"]},
+    )
+    brand_new = _make_upstream_model(
+        "gpt-6.5-nova",
+        raw={"visibility": "list", "additional_speed_tiers": ["fast", "ultrafast"]},
+    )
+
+    registry = get_model_registry()
+    await registry.update(
+        {"promax": [promax_astra, brand_new], "pro": [pro_astra]},
+        per_account_results={
+            "acct-promax-1": [promax_astra, brand_new],
+            "acct-pro-1": [pro_astra],
+        },
+        client_version="0.177.1",
+        refreshed_at=now,
+    )
+
+    async with SessionLocal() as session:
+        repo = ModelCatalogRepository(session)
+        await repo.persist_refresh(
+            merged_models={"gpt-6.2-astra": pro_astra},
+            per_account_models={"acct-pro-1": [pro_astra]},
+            client_version="0.177.1",
+            refreshed_at=now,
+        )
+        await session.commit()
+
+    async with SessionLocal() as session:
+        repo = ModelCatalogRepository(session)
+        await repo.persist_refresh(
+            merged_models={"gpt-6.2-astra": promax_astra, "gpt-6.5-nova": brand_new},
+            per_account_models={
+                "acct-promax-1": [promax_astra, brand_new],
+                "acct-pro-1": [pro_astra],
+            },
+            client_version="0.177.1",
+            refreshed_at=now,
+        )
+        await session.commit()
+
+    promax_resp = await async_client.get(
+        "/backend-api/codex/models",
+        headers={"X-Codex-Lb-Account": "promax.user"},
+    )
+    assert promax_resp.status_code == 200
+    promax_models = {m["slug"]: m for m in promax_resp.json()["models"]}
+    assert promax_models["gpt-6.2-astra"]["additional_speed_tiers"] == ["fast", "ultrafast"]
+    assert "gpt-6.5-nova" in promax_models
+
+    pro_resp = await async_client.get(
+        "/backend-api/codex/models",
+        headers={"X-Codex-Lb-Account": "pro.user"},
+    )
+    assert pro_resp.status_code == 200
+    pro_models = {m["slug"]: m for m in pro_resp.json()["models"]}
+    assert pro_models["gpt-6.2-astra"]["additional_speed_tiers"] == ["fast"]
+    assert "gpt-6.5-nova" not in pro_models
+
+    dash_resp = await async_client.get("/api/dashboard/models")
+    assert dash_resp.status_code == 200
+    dash = dash_resp.json()
+    assert dash["clientVersion"] == "0.177.1"
+    assert dash["newModelCount"] == 1
+    assert dash["models"][0]["slug"] == "gpt-6.5-nova"
+    assert dash["models"][0]["isNew"] is True
+    assert dash["models"][0]["firstSeenAt"] is not None
+    assert dash["models"][0]["accountEmails"] == ["promax.user@example.com"]

@@ -312,6 +312,7 @@ class _WebSocketConnectionMixin:
                 prefer_earlier_reset_accounts=prefer_earlier_reset,
                 routing_strategy=routing_strategy,
                 model=model,
+                service_tier=request_state.service_tier,
                 exclude_account_ids=exclude_account_ids,
                 preferred_account_id=preferred_account_id,
                 required_upstream_wire_api=required_upstream_wire_api,

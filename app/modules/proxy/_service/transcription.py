@@ -29,6 +29,7 @@ from app.modules.proxy._service.budget import (
 )
 from app.modules.proxy._service.support import _REQUEST_TRANSPORT_HTTP, _routing_strategy
 from app.modules.proxy._service.upstream_account import (
+    _account_codex_installation_id,
     _account_upstream_base_url,
     _upstream_account_header_value,
 )
@@ -90,6 +91,7 @@ class _TranscriptionRuntimeService(Protocol):
         access_token: str,
         account_id: str | None,
         base_url: str | None,
+        codex_installation_id: str | None = None,
     ) -> dict[str, JsonValue]: ...
 
 
@@ -163,6 +165,7 @@ class _TranscriptionRuntimeMixin:
                         access_token=access_token,
                         account_id=account_id,
                         base_url=_account_upstream_base_url(target),
+                        codex_installation_id=_account_codex_installation_id(target),
                     )
                 finally:
                     pop_transcribe_timeout_overrides(timeout_tokens)

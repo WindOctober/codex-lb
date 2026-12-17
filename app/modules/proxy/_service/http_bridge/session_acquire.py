@@ -184,6 +184,7 @@ class _HTTPBridgeSessionAcquireService(Protocol):
         incoming_turn_state: str | None,
         previous_response_id: str | None,
         request_model: str | None,
+        request_service_tier: str | None = None,
         required_upstream_wire_api: str | None = None,
         incoming_affinity: _AffinityPolicy | None = None,
     ) -> bool: ...
@@ -384,6 +385,7 @@ class _HTTPBridgeSessionAcquireMixin:
         preferred_account_id: str | None = None,
         trace_request_id: str | None = None,
         request_deadline_at: float | None = None,
+        request_service_tier: str | None = None,
     ) -> "_HTTPBridgeSession": ...
 
     @overload
@@ -411,6 +413,7 @@ class _HTTPBridgeSessionAcquireMixin:
         preferred_account_id: str | None = None,
         trace_request_id: str | None = None,
         request_deadline_at: float | None = None,
+        request_service_tier: str | None = None,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
 
     async def _get_or_create_http_bridge_session(
@@ -437,6 +440,7 @@ class _HTTPBridgeSessionAcquireMixin:
         preferred_account_id: str | None = None,
         trace_request_id: str | None = None,
         request_deadline_at: float | None = None,
+        request_service_tier: str | None = None,
         _deadline_guarded: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
         if request_deadline_at is not None and not _deadline_guarded:
@@ -466,6 +470,7 @@ class _HTTPBridgeSessionAcquireMixin:
                     preferred_account_id=preferred_account_id,
                     trace_request_id=trace_request_id,
                     request_deadline_at=request_deadline_at,
+                    request_service_tier=request_service_tier,
                     _deadline_guarded=True,
                 ),
                 name=f"http-bridge-acquire-{trace_request_id or key.affinity_kind}",
@@ -766,6 +771,7 @@ class _HTTPBridgeSessionAcquireMixin:
                         incoming_turn_state=incoming_turn_state,
                         previous_response_id=previous_response_id,
                         request_model=request_model,
+                        request_service_tier=request_service_tier,
                         required_upstream_wire_api=affinity.required_upstream_wire_api,
                         incoming_affinity=affinity,
                     )
@@ -950,12 +956,14 @@ class _HTTPBridgeSessionAcquireMixin:
                             previous_session is not None
                             and not previous_session.closed
                             and previous_session.account.status == AccountStatus.ACTIVE
+                            and _http_bridge_session_allows_api_key(previous_session, api_key)
                             and self._http_bridge_session_reusable_for_request_compatible(
                                 session=previous_session,
                                 key=previous_key,
                                 incoming_turn_state=incoming_turn_state,
                                 previous_response_id=previous_response_id,
                                 request_model=request_model,
+                                request_service_tier=request_service_tier,
                                 required_upstream_wire_api=affinity.required_upstream_wire_api,
                                 incoming_affinity=affinity,
                             )
@@ -1194,6 +1202,7 @@ class _HTTPBridgeSessionAcquireMixin:
                         incoming_turn_state=incoming_turn_state,
                         previous_response_id=previous_response_id,
                         request_model=request_model,
+                        request_service_tier=request_service_tier,
                         required_upstream_wire_api=affinity.required_upstream_wire_api,
                         incoming_affinity=affinity,
                     )
@@ -1290,6 +1299,7 @@ class _HTTPBridgeSessionAcquireMixin:
                     affinity=affinity,
                     api_key=api_key,
                     request_model=request_model,
+                    request_service_tier=request_service_tier,
                     idle_ttl_seconds=effective_idle_ttl_seconds,
                     request_stage=request_stage,
                     preferred_account_id=create_preferred_account_id,

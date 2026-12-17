@@ -12,7 +12,7 @@ from fastapi import WebSocket
 from pydantic import ValidationError
 
 from app.core.balancer import RoutingStrategy
-from app.core.clients.proxy import ProxyResponseError
+from app.core.clients.proxy import ProxyResponseError, stamp_response_create_text_installation_id
 from app.core.clients.proxy_websocket import UpstreamResponsesWebSocket, filter_inbound_websocket_headers
 from app.core.config.settings import Settings
 from app.core.errors import openai_error
@@ -62,6 +62,7 @@ from app.modules.proxy._service.support import (
     _WebSocketUpstreamControl,
 )
 from app.modules.proxy._service.upstream_account import (
+    _account_codex_installation_id,
     _account_supports_required_upstream_wire_api,
     _api_key_allows_account,
 )
@@ -1000,6 +1001,10 @@ class _WebSocketOrchestrationMixin:
                                 text_data,
                                 account,
                                 api_key=request_state.api_key,
+                            )
+                            text_data = stamp_response_create_text_installation_id(
+                                text_data,
+                                _account_codex_installation_id(account),
                             )
                             if forwarded_service_tier is not None:
                                 request_state.service_tier = forwarded_service_tier

@@ -38,3 +38,35 @@ raw prompt, continuation identifiers, and credentials are not included. An optio
   `fingerprint` in the bracketed diagnostic suffix. Equal fingerprints identify the same normalized
   provider error without exposing its free-form message. Unsafe code/type identifiers appear as
   `sha256:<prefix>` rather than raw values.
+
+
+### Direct Responses timing and outcomes
+
+Join `responses_local_timing`, `responses_http_timing` and `responses_http_outcome`
+by request ID. Upload ends when the local writer returns. A missing phase has no
+observation. Reused connections can omit connection timing. A shared turn hash
+can join tool continuations, so it cannot establish that two attempts are identical.
+For example, HTTP 200 followed by `event=error phase=before_text` means the stream
+opened and failed before text arrived. A downstream disconnect can also produce
+`closed_without_terminal`. Compare the request history before attributing a cause.
+
+Auto selection uses paired probes and up to nine recent cold connections per route.
+It includes connection medians only with at least three samples on both routes in
+180 seconds. A change requires a persistent advantage of at least 100 ms and 20%
+plus the cooldown. Model reasoning time and pinned connections do not affect this
+score. For slow account selection, compare both usage windows against the
+`COALESCE(window, 'primary')` expression used by the latest-usage index.
+
+### Account proxy assignments
+
+Set `CODEX_LB_ACCOUNT_PROXY_PORTS` in the ignored local configuration. For example,
+`{"example-account":17806,"other-account":17803}` maps exact upstream account IDs
+to loopback HTTP listeners. Update the mapping if an ID changes. The dashboard
+shows the global route. Check `pinned_port` on individual attempts to verify a binding.
+
+The primary launcher checks the optional private `var/account-mihomo/config.yaml`
+(JSON syntax) and listener ownership. Keep this directory owner-only. A node change
+behind an existing port needs a private proxy restart. Different ports can share
+an external IP. A traced reset during connection setup can retry once on that same
+port after 150 ms if at least one second remains. Inspect
+`responses_pinned_connect_retry` for the elapsed time and port.

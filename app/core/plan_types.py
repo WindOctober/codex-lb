@@ -23,6 +23,11 @@ RATE_LIMIT_PLAN_TYPES: Final[set[str]] = {
     "k12",
 }
 
+FREE_ACCOUNT_PLAN_TYPES: Final[frozenset[str]] = frozenset({"free", "free_workspace"})
+PAID_TARGETABLE_PLAN_TYPES: Final[frozenset[str]] = frozenset(
+    plan for plan in ACCOUNT_PLAN_TYPES if plan not in FREE_ACCOUNT_PLAN_TYPES
+)
+
 
 def _clean_plan_type(value: str | None) -> str | None:
     if value is None:
@@ -69,3 +74,53 @@ def normalize_rate_limit_plan_type(value: str | None) -> str | None:
         return None
     normalized = cleaned.lower()
     return normalized if normalized in RATE_LIMIT_PLAN_TYPES else None
+
+
+def is_free_account_plan(value: str | None) -> bool:
+    cleaned = _clean_plan_type(value)
+    if cleaned is None:
+        return False
+    return cleaned.lower() in FREE_ACCOUNT_PLAN_TYPES
+
+
+def canonicalize_service_tier(value: str | None) -> str:
+    if value is None:
+        return "default"
+    cleaned = value.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return "default"
+    if cleaned == "fast":
+        return "priority"
+    return cleaned
+
+
+def supported_service_tiers_for_plan(
+    plan_type: str | None,
+    *,
+    provider_kind: str = "openai_oauth",
+) -> tuple[str, ...]:
+    if provider_kind == "api_key":
+        return ("default", "flex", "priority", "ultrafast")
+    if is_free_account_plan(plan_type):
+        return ("default",)
+    if normalize_account_plan_type(plan_type) == "promax":
+        return ("default", "flex", "priority", "ultrafast")
+    return ("default", "flex", "priority")
+
+
+def account_supports_service_tier(
+    plan_type: str | None,
+    service_tier: str | None,
+    *,
+    provider_kind: str = "openai_oauth",
+) -> bool:
+    canonical_tier = canonicalize_service_tier(service_tier)
+    if canonical_tier in {"default", "flex"}:
+        return True
+    if provider_kind == "api_key":
+        return True
+    if canonical_tier == "ultrafast":
+        return normalize_account_plan_type(plan_type) == "promax"
+    if canonical_tier == "priority":
+        return not is_free_account_plan(plan_type)
+    return True

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.types import JsonValue
 from app.modules.proxy.types import (
@@ -124,6 +126,7 @@ class CodexModelEntry(BaseModel):
     base_instructions: str = ""
     default_reasoning_level: str | None = None
     supported_reasoning_levels: list[ReasoningLevelSchema] = []
+    experimental_supported_tools: list[str] = Field(default_factory=list)
     supported_in_api: bool = True
     priority: int = 0
     minimal_client_version: str | None = None
@@ -201,3 +204,64 @@ class V1UsageResponse(BaseModel):
     cached_input_tokens: int
     total_cost_usd: float
     limits: list[V1UsageLimitResponse]
+
+
+class ProxyAccountModelItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str
+    display_name: str
+    visibility: str = "list"
+    service_tiers: list[str] = Field(default_factory=list)
+
+
+class ProxyAccountItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str
+    email: str
+    selector_alias: str
+    plan_type: str
+    provider_kind: str
+    status: str
+    supported_service_tiers: list[str]
+    primary_remaining_percent: float | None = None
+    secondary_remaining_percent: float | None = None
+    reset_at_primary: datetime | None = None
+    reset_at_secondary: datetime | None = None
+    codex_installation_id_prefix: str | None = None
+    available_models: list[ProxyAccountModelItem] = Field(default_factory=list)
+    models_refreshed_at: datetime | None = None
+
+
+class ProxyAccountListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    object: str = "list"
+    accounts: list[ProxyAccountItem]
+
+
+class ProxySessionRoutedAccountItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str
+    email: str | None = None
+    plan_type: str | None = None
+    request_count: int
+    requested_service_tiers: list[str]
+    actual_service_tiers: list[str]
+
+
+class ProxySessionRoutingSummaryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    request_count: int
+    input_tokens: int
+    output_tokens: int
+    cached_input_tokens: int
+    reasoning_tokens: int
+    models: list[str]
+    requested_service_tiers: list[str]
+    actual_service_tiers: list[str]
+    routed_accounts: list[ProxySessionRoutedAccountItem]

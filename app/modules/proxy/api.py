@@ -29,7 +29,7 @@ from app.core.clients.proxy import ProxyResponseError, _is_native_codex_request
 from app.core.config.settings import Settings, get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.errors import OpenAIErrorEnvelope, openai_error, response_failed_event
-from app.core.exceptions import ProxyAuthError, ProxyRateLimitError
+from app.core.exceptions import ProxyAuthError, ProxyInvalidRequest, ProxyRateLimitError
 from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, bridge_public_contract_error_total
 from app.core.middleware.api_firewall import _parse_trusted_proxy_networks, resolve_connection_client_ip
 from app.core.openai.chat_requests import ChatCompletionsRequest
@@ -37,7 +37,14 @@ from app.core.openai.chat_responses import ChatCompletionResult, collect_chat_co
 from app.core.openai.codex_search import CodexSearchRequest, CodexSearchResponse
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.images import V1ImageResponse, V1ImagesEditsForm, V1ImagesGenerationsRequest
-from app.core.openai.model_registry import UpstreamModel, get_model_registry, is_public_model
+from app.core.openai.model_registry import (
+    UpstreamModel,
+    _merge_upstream_models,
+    extract_model_speed_tiers,
+    get_model_registry,
+    is_public_model,
+    model_visibility,
+)
 from app.core.openai.models import (
     CompactResponseResult,
     OpenAIError,
@@ -54,12 +61,17 @@ from app.core.openai.response_create import (
     _responses_request_uses_image_generation,
 )
 from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRequest
+from app.core.plan_types import (
+    canonicalize_account_plan_type,
+    is_free_account_plan,
+    supported_service_tiers_for_plan,
+)
 from app.core.resilience.overload import is_local_overload_error_code, merge_retry_after_headers
 from app.core.runtime_logging import log_error_response
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
-from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus
+from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus, CodexSessionAlias, RequestLog
 from app.db.session import get_background_session
 from app.dependencies import ProxyContext, get_proxy_context, get_proxy_websocket_context
 from app.modules.accounts.repository import AccountsRepository
@@ -73,6 +85,12 @@ from app.modules.api_keys.service import (
     ApiKeysService,
     ApiKeyUsageReservationData,
 )
+from app.modules.codex_sessions.identity import (
+    CodexIdentityAliasKind,
+    CodexIdentityError,
+    resolve_codex_native_identity_alias,
+    resolve_tenant_scope,
+)
 from app.modules.firewall.repository import FirewallRepository
 from app.modules.firewall.service import FirewallRepositoryPort, FirewallService
 from app.modules.proxy import images_service as images_service_module
@@ -83,6 +101,16 @@ from app.modules.proxy._service.support import (
     _CompactReservationOwnership,
 )
 from app.modules.proxy._service.transport_policy import _http_upstream_transport_override
+from app.modules.proxy._service.upstream_account import (
+    _api_key_allows_account,
+    _freeze_account_snapshot,
+)
+from app.modules.proxy.account_targeting import (
+    RequestRoutingResolution,
+    bind_request_account_scope,
+    resolve_request_routing,
+    selector_alias_for_account,
+)
 from app.modules.proxy.helpers import _rate_limit_details
 from app.modules.proxy.http_bridge_forwarding import parse_forwarded_request
 from app.modules.proxy.request_policy import (
@@ -97,6 +125,11 @@ from app.modules.proxy.schemas import (
     ModelListItem,
     ModelListResponse,
     ModelMetadata,
+    ProxyAccountItem,
+    ProxyAccountListResponse,
+    ProxyAccountModelItem,
+    ProxySessionRoutedAccountItem,
+    ProxySessionRoutingSummaryResponse,
     RateLimitStatusPayload,
     ReasoningLevelSchema,
     V1UsageLimitResponse,
@@ -114,11 +147,18 @@ logger = logging.getLogger(__name__)
 
 
 class _OwnedStreamingResponse(StreamingResponse):
+    # A disconnect before the first body send skips an unstarted generator's finally block.
+    opened_stream: AsyncIterator[str] | None = None
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await _close_async_iterator(cast(AsyncIterator[str], self.body_iterator))
+            try:
+                await _close_async_iterator(cast(AsyncIterator[str], self.body_iterator))
+            finally:
+                if self.opened_stream is not None:
+                    await _close_async_iterator(self.opened_stream)
 
 
 _PUBLIC_RESPONSE_OUTPUT_ITEM_TYPES = frozenset(
@@ -177,6 +217,7 @@ _TRANSCRIPTION_MODEL = "gpt-4o-transcribe"
 _UNAVAILABLE_SELECTION_ERROR_CODES = {
     "no_accounts",
     "no_plan_support_for_model",
+    "no_plan_support_for_service_tier",
     "additional_quota_data_unavailable",
     "no_additional_quota_eligible_accounts",
     "upstream_capability_unavailable",
@@ -260,14 +301,26 @@ async def codex_alpha_search(
         return model_access_error
     if effective_model != payload.model:
         payload = payload.model_copy(update={"model": effective_model})
+    routing, routing_error = await _resolve_request_routing_before_deadline(
+        request,
+        request.headers,
+        api_key=api_key,
+        service_tier=None,
+        context=context,
+        request_deadline_at=request_deadline_at,
+        label="Codex alpha search account-routing preflight",
+    )
+    if routing_error is not None:
+        return routing_error
     try:
-        result = await context.service.search_codex(
-            payload,
-            request.headers,
-            api_key=api_key,
-            request_started_at=request_started_at,
-            request_deadline_at=request_deadline_at,
-        )
+        with bind_request_account_scope(routing.scoped_account_ids):
+            result = await context.service.search_codex(
+                payload,
+                request.headers,
+                api_key=routing.api_key,
+                request_started_at=request_started_at,
+                request_deadline_at=request_deadline_at,
+            )
     except ProxyResponseError as exc:
         return _logged_error_json_response(request, exc.status_code, exc.payload)
     return JSONResponse(content=result.to_payload())
@@ -282,17 +335,32 @@ async def responses_websocket(
     if denial is not None:
         await websocket.send_denial_response(denial)
         return
+    try:
+        routing = await _resolve_request_routing_for_headers(
+            websocket.headers,
+            api_key=api_key,
+            service_tier=None,
+        )
+    except ProxyInvalidRequest as exc:
+        await websocket.send_denial_response(
+            JSONResponse(
+                status_code=exc.status_code,
+                content=openai_error(exc.code, exc.message, error_type=exc.error_type),
+            )
+        )
+        return
     turn_state = proxy_service_module.ensure_downstream_turn_state(websocket.headers)
     await websocket.accept(headers=proxy_service_module.build_downstream_turn_state_accept_headers(turn_state))
     forwarded_headers = dict(websocket.headers)
     forwarded_headers.setdefault("x-codex-turn-state", turn_state)
-    await context.service.proxy_responses_websocket(
-        websocket,
-        forwarded_headers,
-        codex_session_affinity=True,
-        openai_cache_affinity=True,
-        api_key=api_key,
-    )
+    with bind_request_account_scope(routing.scoped_account_ids):
+        await context.service.proxy_responses_websocket(
+            websocket,
+            forwarded_headers,
+            codex_session_affinity=True,
+            openai_cache_affinity=True,
+            api_key=routing.api_key,
+        )
 
 
 @v1_router.post(
@@ -445,31 +513,78 @@ async def v1_responses_websocket(
     if denial is not None:
         await websocket.send_denial_response(denial)
         return
+    try:
+        routing = await _resolve_request_routing_for_headers(
+            websocket.headers,
+            api_key=api_key,
+            service_tier=None,
+        )
+    except ProxyInvalidRequest as exc:
+        await websocket.send_denial_response(
+            JSONResponse(
+                status_code=exc.status_code,
+                content=openai_error(exc.code, exc.message, error_type=exc.error_type),
+            )
+        )
+        return
     turn_state = proxy_service_module.ensure_downstream_turn_state(websocket.headers)
     await websocket.accept(headers=proxy_service_module.build_downstream_turn_state_accept_headers(turn_state))
     forwarded_headers = dict(websocket.headers)
     forwarded_headers.setdefault("x-codex-turn-state", turn_state)
-    await context.service.proxy_responses_websocket(
-        websocket,
-        forwarded_headers,
-        codex_session_affinity=False,
-        openai_cache_affinity=True,
-        api_key=api_key,
-    )
+    with bind_request_account_scope(routing.scoped_account_ids):
+        await context.service.proxy_responses_websocket(
+            websocket,
+            forwarded_headers,
+            codex_session_affinity=False,
+            openai_cache_affinity=True,
+            api_key=routing.api_key,
+        )
+
+
+@router.get("/accounts", response_model=ProxyAccountListResponse)
+async def codex_accounts(
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> ProxyAccountListResponse:
+    return await _build_proxy_accounts_response(api_key)
+
+
+@v1_router.get("/accounts", response_model=ProxyAccountListResponse)
+async def v1_accounts(
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> ProxyAccountListResponse:
+    return await _build_proxy_accounts_response(api_key)
+
+
+@router.get("/routing/sessions/{session_id}", response_model=ProxySessionRoutingSummaryResponse)
+async def codex_session_routing_summary(
+    session_id: str,
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> ProxySessionRoutingSummaryResponse:
+    return await _build_proxy_session_routing_summary(session_id, api_key)
+
+
+@v1_router.get("/routing/sessions/{session_id}", response_model=ProxySessionRoutingSummaryResponse)
+async def v1_session_routing_summary(
+    session_id: str,
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> ProxySessionRoutingSummaryResponse:
+    return await _build_proxy_session_routing_summary(session_id, api_key)
 
 
 @router.get("/models", response_model=CodexModelsResponse)
 async def models(
+    request: Request,
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
-    return await _build_codex_models_response(api_key)
+    return await _build_codex_models_response(api_key, request=request)
 
 
 @v1_router.get("/models", response_model=ModelListResponse)
 async def v1_models(
+    request: Request,
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
-    return await _build_models_response(api_key)
+    return await _build_models_response(api_key, request=request)
 
 
 @v1_router.get("/usage", response_model=V1UsageResponse)
@@ -1128,7 +1243,46 @@ async def _finalize_image_request_accounting(
     )
 
 
-async def _build_codex_models_response(api_key: ApiKeyData | None) -> Response:
+async def _models_for_request_scope(
+    api_key: ApiKeyData | None,
+    request: Request | None,
+) -> dict[str, UpstreamModel]:
+    registry = get_model_registry()
+    if request is None:
+        return registry.get_models_with_fallback()
+    raw_account = request.headers.get("x-codex-lb-account")
+    raw_plan = request.headers.get("x-codex-lb-plan")
+    if not raw_account and not raw_plan:
+        return registry.get_models_with_fallback()
+    try:
+        resolution = await _resolve_request_routing_for_headers(
+            request.headers,
+            api_key=api_key,
+            service_tier=None,
+        )
+    except ProxyInvalidRequest:
+        return registry.get_models_with_fallback()
+    matched_ids = resolution.scoped_account_ids
+    if not matched_ids:
+        return registry.get_models_with_fallback()
+    merged: dict[str, UpstreamModel] = {}
+    for acct_id in sorted(matched_ids):
+        acct_models = registry.get_account_models(acct_id)
+        if not acct_models:
+            continue
+        for slug, model in acct_models.items():
+            if slug in merged:
+                merged[slug] = _merge_upstream_models(merged[slug], model)
+            else:
+                merged[slug] = model
+    return merged if merged else registry.get_models_with_fallback()
+
+
+async def _build_codex_models_response(
+    api_key: ApiKeyData | None,
+    *,
+    request: Request | None = None,
+) -> Response:
     reservation = await _enforce_request_limits(
         api_key,
         request_model=None,
@@ -1136,8 +1290,7 @@ async def _build_codex_models_response(api_key: ApiKeyData | None) -> Response:
     )
 
     allowed_models = _allowed_models_for_api_key(api_key)
-    registry = get_model_registry()
-    models = registry.get_models_with_fallback()
+    models = await _models_for_request_scope(api_key, request)
 
     if not models:
         await _release_reservation(reservation)
@@ -1159,7 +1312,11 @@ async def _build_codex_models_response(api_key: ApiKeyData | None) -> Response:
     return JSONResponse(content=CodexModelsResponse(models=entries, data=data).model_dump(mode="json"))
 
 
-async def _build_models_response(api_key: ApiKeyData | None) -> Response:
+async def _build_models_response(
+    api_key: ApiKeyData | None,
+    *,
+    request: Request | None = None,
+) -> Response:
     reservation = await _enforce_request_limits(
         api_key,
         request_model=None,
@@ -1169,8 +1326,7 @@ async def _build_models_response(api_key: ApiKeyData | None) -> Response:
     allowed_models = _allowed_models_for_api_key(api_key)
     created = int(time.time())
 
-    registry = get_model_registry()
-    models = registry.get_models_with_fallback()
+    models = await _models_for_request_scope(api_key, request)
 
     if not models:
         await _release_reservation(reservation)
@@ -1265,29 +1421,31 @@ def _to_codex_model_entry(model: UpstreamModel) -> CodexModelEntry:
         if key not in skip_keys and isinstance(value, (bool, int, float, str, type(None), list, Mapping)):
             extra[key] = value
 
-    return CodexModelEntry(
-        slug=model.slug,
-        display_name=model.display_name,
-        description=model.description,
-        base_instructions=model.base_instructions,
-        default_reasoning_level=model.default_reasoning_level,
-        supported_reasoning_levels=[
-            ReasoningLevelSchema(effort=rl.effort, description=rl.description)
-            for rl in model.supported_reasoning_levels
-        ],
-        supported_in_api=model.supported_in_api,
-        priority=model.priority,
-        minimal_client_version=model.minimal_client_version,
-        supports_reasoning_summaries=model.supports_reasoning_summaries,
-        support_verbosity=model.support_verbosity,
-        default_verbosity=model.default_verbosity,
-        supports_parallel_tool_calls=model.supports_parallel_tool_calls,
-        context_window=_effective_context_window(model),
-        input_modalities=list(model.input_modalities),
-        available_in_plans=sorted(model.available_in_plans),
-        prefer_websockets=model.prefer_websockets,
-        visibility=_model_visibility(model),
-        **extra,
+    return CodexModelEntry.model_validate(
+        dict(
+            slug=model.slug,
+            display_name=model.display_name,
+            description=model.description,
+            base_instructions=model.base_instructions,
+            default_reasoning_level=model.default_reasoning_level,
+            supported_reasoning_levels=[
+                ReasoningLevelSchema(effort=rl.effort, description=rl.description)
+                for rl in model.supported_reasoning_levels
+            ],
+            supported_in_api=model.supported_in_api,
+            priority=model.priority,
+            minimal_client_version=model.minimal_client_version,
+            supports_reasoning_summaries=model.supports_reasoning_summaries,
+            support_verbosity=model.support_verbosity,
+            default_verbosity=model.default_verbosity,
+            supports_parallel_tool_calls=model.supports_parallel_tool_calls,
+            context_window=_effective_context_window(model),
+            input_modalities=list(model.input_modalities),
+            available_in_plans=sorted(model.available_in_plans),
+            prefer_websockets=model.prefer_websockets,
+            visibility=_model_visibility(model),
+            **extra,
+        )
     )
 
 
@@ -1603,6 +1761,20 @@ async def _stream_responses(
     assert request_deadline_at is not None
 
     apply_api_key_enforcement(payload, api_key)
+    routing_headers = forwarded_headers or request.headers
+    routing, routing_error = await _resolve_request_routing_before_deadline(
+        request,
+        routing_headers,
+        api_key=api_key,
+        service_tier=payload.service_tier,
+        context=context,
+        request_deadline_at=request_deadline_at,
+        label="streaming Responses account-routing preflight",
+    )
+    if routing_error is not None:
+        return routing_error
+    api_key = routing.api_key
+    scoped_account_ids = routing.scoped_account_ids
     model_access_remaining = request_deadline_at - time.monotonic()
     if model_access_remaining <= 0:
         return _logged_error_json_response(
@@ -1806,11 +1978,21 @@ async def _stream_responses(
             )
         raise
     allow_remote_compaction_v2 = _allows_remote_compaction_v2_output(effective_headers)
-    stream = _normalize_public_responses_stream(
-        stream,
-        allow_remote_compaction_v2=allow_remote_compaction_v2,
-        enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+    stream = _stream_with_request_scope(
+        _normalize_public_responses_stream(
+            stream,
+            allow_remote_compaction_v2=allow_remote_compaction_v2,
+            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+        ),
+        scoped_account_ids,
     )
+    if (
+        not bridge_active
+        and not forwarded_request
+        and not enforce_openai_sdk_contract
+        and _is_native_codex_request(effective_headers)
+    ):
+        stream = _native_startup_feedback(stream)
     try:
         first = await stream.__anext__()
     except StopAsyncIteration:
@@ -1846,11 +2028,13 @@ async def _stream_responses(
             label="failed Responses startup cleanup",
         )
         raise
-    return _OwnedStreamingResponse(
+    response = _OwnedStreamingResponse(
         _prepend_first(first, stream),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", **turn_state_headers, **rate_limit_headers},
     )
+    response.opened_stream = stream
+    return response
 
 
 def _strip_internal_bridge_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -1885,6 +2069,19 @@ async def _collect_responses(
     if request_deadline_at is None:
         request_deadline_at = request_started_at + request_budget_seconds
     apply_api_key_enforcement(payload, api_key)
+    routing, routing_error = await _resolve_request_routing_before_deadline(
+        request,
+        request.headers,
+        api_key=api_key,
+        service_tier=payload.service_tier,
+        context=context,
+        request_deadline_at=request_deadline_at,
+        label="non-streaming Responses account-routing preflight",
+    )
+    if routing_error is not None:
+        return routing_error
+    api_key = routing.api_key
+    scoped_account_ids = routing.scoped_account_ids
     model_access_remaining = request_deadline_at - time.monotonic()
     if model_access_remaining <= 0:
         return _logged_error_json_response(
@@ -2014,7 +2211,7 @@ async def _collect_responses(
         raise
     try:
         response_payload = await _collect_responses_payload(
-            stream,
+            _stream_with_request_scope(stream, scoped_account_ids),
             allow_remote_compaction_v2=_allows_remote_compaction_v2_output(request.headers),
         )
     except ProxyResponseError as exc:
@@ -2140,6 +2337,19 @@ async def _compact_responses(
     if request_deadline_at is None:
         request_deadline_at = request_started_at + get_settings().compact_request_budget_seconds
     apply_api_key_enforcement(payload, api_key)
+    routing, routing_error = await _resolve_request_routing_before_deadline(
+        request,
+        request.headers,
+        api_key=api_key,
+        service_tier=_compact_request_service_tier(payload),
+        context=context,
+        request_deadline_at=request_deadline_at,
+        label="Compact account-routing preflight",
+    )
+    if routing_error is not None:
+        return routing_error
+    api_key = routing.api_key
+    scoped_account_ids = routing.scoped_account_ids
     model_access_remaining = request_deadline_at - time.monotonic()
     if model_access_remaining <= 0:
         return _logged_error_json_response(
@@ -2217,17 +2427,18 @@ async def _compact_responses(
         )
     reservation_ownership = _CompactReservationOwnership()
     try:
-        result = await context.service.compact_responses(
-            payload,
-            request.headers,
-            codex_session_affinity=codex_session_affinity,
-            openai_cache_affinity=openai_cache_affinity,
-            api_key=api_key,
-            api_key_reservation=reservation,
-            reservation_ownership=reservation_ownership,
-            request_started_at=request_started_at,
-            request_deadline_at=request_deadline_at,
-        )
+        with bind_request_account_scope(scoped_account_ids):
+            result = await context.service.compact_responses(
+                payload,
+                request.headers,
+                codex_session_affinity=codex_session_affinity,
+                openai_cache_affinity=openai_cache_affinity,
+                api_key=api_key,
+                api_key_reservation=reservation,
+                reservation_ownership=reservation_ownership,
+                request_started_at=request_started_at,
+                request_deadline_at=request_deadline_at,
+            )
     except NotImplementedError:
         error = OpenAIErrorEnvelopeModel(
             error=OpenAIError(
@@ -2309,6 +2520,367 @@ async def codex_usage(
         else await context.service.get_rate_limit_payload()
     )
     return RateLimitStatusPayload.from_data(payload)
+
+
+async def _stream_with_request_scope(
+    stream: AsyncIterator[str],
+    scoped_account_ids: frozenset[str] | None,
+) -> AsyncIterator[str]:
+    iterator = aiter(stream)
+    try:
+        while True:
+            with bind_request_account_scope(scoped_account_ids):
+                try:
+                    line = await anext(iterator)
+                except StopAsyncIteration:
+                    return
+            yield line
+    finally:
+        with bind_request_account_scope(scoped_account_ids):
+            await _close_async_iterator(stream)
+
+
+async def _resolve_request_routing_for_headers(
+    headers: Mapping[str, str],
+    *,
+    api_key: ApiKeyData | None,
+    service_tier: str | None,
+) -> RequestRoutingResolution:
+    from app.core.plan_types import canonicalize_service_tier
+    from app.modules.proxy.account_targeting import HEADER_TARGET_ACCOUNT, HEADER_TARGET_PLAN
+
+    has_headers = any(
+        name.lower() in {HEADER_TARGET_ACCOUNT, HEADER_TARGET_PLAN} and value.strip() for name, value in headers.items()
+    )
+    canonical_tier = canonicalize_service_tier(service_tier)
+    needs_key_tier_check = (
+        canonical_tier in {"ultrafast", "priority"} and api_key is not None and api_key.account_assignment_scope_enabled
+    )
+    if not has_headers and not needs_key_tier_check:
+        return RequestRoutingResolution(api_key=api_key, scoped_account_ids=None)
+    async with get_background_session() as session:
+        accounts = [_freeze_account_snapshot(acc) for acc in await AccountsRepository(session).list_accounts()]
+    return resolve_request_routing(
+        headers,
+        accounts=accounts,
+        api_key=api_key,
+        service_tier=service_tier,
+    )
+
+
+async def _resolve_request_routing_before_deadline(
+    request: Request,
+    headers: Mapping[str, str],
+    *,
+    api_key: ApiKeyData | None,
+    service_tier: str | None,
+    context: ProxyContext,
+    request_deadline_at: float,
+    label: str,
+) -> tuple[RequestRoutingResolution, JSONResponse | None]:
+    remaining = request_deadline_at - time.monotonic()
+    if remaining <= 0:
+        return RequestRoutingResolution(api_key=api_key, scoped_account_ids=None), _logged_error_json_response(
+            request,
+            504,
+            openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+        )
+    try:
+        routing = await _await_operation_before_hard_timeout(
+            _resolve_request_routing_for_headers(
+                headers,
+                api_key=api_key,
+                service_tier=service_tier,
+            ),
+            timeout_seconds=remaining,
+            tasks=context.service._proxy_cleanup_tasks,
+            label=label,
+        )
+    except TimeoutError:
+        return RequestRoutingResolution(api_key=api_key, scoped_account_ids=None), _logged_error_json_response(
+            request,
+            504,
+            openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+        )
+    except ProxyInvalidRequest as exc:
+        return RequestRoutingResolution(api_key=api_key, scoped_account_ids=None), _logged_error_json_response(
+            request,
+            exc.status_code,
+            openai_error(exc.code, exc.message, error_type=exc.error_type),
+        )
+    return routing, None
+
+
+async def _build_proxy_accounts_response(api_key: ApiKeyData | None) -> ProxyAccountListResponse:
+    async with get_background_session() as session:
+        accounts_repo = AccountsRepository(session)
+        usage_repo = UsageRepository(session)
+        all_accounts = [_freeze_account_snapshot(acc) for acc in await accounts_repo.list_accounts()]
+        raw_primary = await usage_repo.latest_by_account()
+        raw_secondary = await usage_repo.latest_by_account(window="secondary")
+        primary_latest = {acc_id: (float(entry.used_percent), entry.reset_at) for acc_id, entry in raw_primary.items()}
+        secondary_latest = {
+            acc_id: (float(entry.used_percent), entry.reset_at) for acc_id, entry in raw_secondary.items()
+        }
+
+    eligible_accounts = [
+        account
+        for account in all_accounts
+        if _api_key_allows_account(api_key, account)
+        and (account.provider_kind == ACCOUNT_PROVIDER_API_KEY or not is_free_account_plan(account.plan_type))
+    ]
+    items: list[ProxyAccountItem] = []
+    for account in sorted(eligible_accounts, key=lambda item: (item.plan_type or "", item.email or item.id)):
+        primary_entry = primary_latest.get(account.id)
+        secondary_entry = secondary_latest.get(account.id)
+        primary_remaining = round(max(0.0, 100.0 - primary_entry[0]), 2) if primary_entry is not None else None
+        secondary_remaining = round(max(0.0, 100.0 - secondary_entry[0]), 2) if secondary_entry is not None else None
+        reset_primary = (
+            datetime.fromtimestamp(primary_entry[1], tz=timezone.utc)
+            if primary_entry is not None and primary_entry[1] is not None
+            else None
+        )
+        reset_secondary = (
+            datetime.fromtimestamp(secondary_entry[1], tz=timezone.utc)
+            if secondary_entry is not None and secondary_entry[1] is not None
+            else None
+        )
+        canonical_plan = canonicalize_account_plan_type(account.plan_type) or account.plan_type
+        status_str = account.status.value if isinstance(account.status, AccountStatus) else str(account.status)
+        registry = get_model_registry()
+        acct_models_map = (
+            registry.get_account_models(account.id) if account.provider_kind != ACCOUNT_PROVIDER_API_KEY else None
+        )
+        acct_models_items: list[ProxyAccountModelItem] = []
+        if acct_models_map:
+            ordered_models = sorted(
+                acct_models_map.values(),
+                key=lambda m: (0 if model_visibility(m) == "list" else 1, m.priority, m.slug),
+            )
+            acct_models_items = [
+                ProxyAccountModelItem(
+                    slug=m.slug,
+                    display_name=m.display_name or m.slug,
+                    visibility=model_visibility(m),
+                    service_tiers=list(extract_model_speed_tiers(m)),
+                )
+                for m in ordered_models
+                if m.supported_in_api
+            ]
+        elif account.provider_kind == ACCOUNT_PROVIDER_API_KEY:
+            acct_models_items = [
+                ProxyAccountModelItem(slug=mid, display_name=mid, visibility="list", service_tiers=[])
+                for mid in _provider_supported_models(account)
+            ]
+        acct_refreshed_raw = (
+            registry.get_account_refreshed_at(account.id) if account.provider_kind != ACCOUNT_PROVIDER_API_KEY else None
+        )
+        acct_refreshed = (
+            acct_refreshed_raw.replace(tzinfo=timezone.utc)
+            if acct_refreshed_raw is not None and acct_refreshed_raw.tzinfo is None
+            else acct_refreshed_raw
+        )
+        raw_inst_id = getattr(account, "codex_installation_id", None)
+        inst_prefix = raw_inst_id[:8] if isinstance(raw_inst_id, str) and raw_inst_id.strip() else None
+        items.append(
+            ProxyAccountItem(
+                account_id=account.id,
+                email=account.email,
+                selector_alias=selector_alias_for_account(account, non_free_accounts=eligible_accounts),
+                plan_type=canonical_plan,
+                provider_kind=account.provider_kind,
+                status=status_str,
+                supported_service_tiers=list(
+                    supported_service_tiers_for_plan(canonical_plan, provider_kind=account.provider_kind)
+                ),
+                primary_remaining_percent=primary_remaining,
+                secondary_remaining_percent=secondary_remaining,
+                reset_at_primary=reset_primary,
+                reset_at_secondary=reset_secondary,
+                codex_installation_id_prefix=inst_prefix,
+                available_models=acct_models_items,
+                models_refreshed_at=acct_refreshed,
+            )
+        )
+    return ProxyAccountListResponse(accounts=items)
+
+
+async def _build_proxy_session_routing_summary(
+    session_id: str,
+    api_key: ApiKeyData | None,
+) -> ProxySessionRoutingSummaryResponse:
+    cleaned_session_id = session_id.strip()
+    if not cleaned_session_id:
+        raise ProxyInvalidRequest("session_id is required", code="invalid_session_id")
+    settings = get_settings()
+    tenant_scope = resolve_tenant_scope(
+        api_key_id=api_key.id if api_key is not None else None,
+        anonymous_scope=(None if api_key is not None else settings.codex_session_anonymous_tenant_scope),
+    )
+    alias_keys: list[str] = []
+    for kind in (CodexIdentityAliasKind.THREAD, CodexIdentityAliasKind.ROOT_SESSION):
+        try:
+            alias = resolve_codex_native_identity_alias(cleaned_session_id, tenant_scope=tenant_scope, kind=kind)
+        except CodexIdentityError:
+            continue
+        alias_keys.append(alias.key)
+
+    async with get_background_session() as session:
+        candidate_session_ids = {cleaned_session_id}
+        if alias_keys:
+            alias_stmt = select(CodexSessionAlias.session_policy_id).where(
+                CodexSessionAlias.tenant_scope == tenant_scope.key,
+                CodexSessionAlias.alias_key.in_(alias_keys),
+            )
+            for (policy_id,) in (await session.execute(alias_stmt)).all():
+                if policy_id:
+                    candidate_session_ids.add(policy_id)
+
+        stmt = (
+            select(RequestLog, Account.email, Account.plan_type)
+            .outerjoin(Account, RequestLog.account_id == Account.id)
+            .where(RequestLog.session_id.in_(candidate_session_ids))
+            .order_by(RequestLog.id.asc())
+        )
+        if api_key is not None:
+            stmt = stmt.where(RequestLog.api_key_id == api_key.id)
+        else:
+            stmt = stmt.where(RequestLog.api_key_id.is_(None))
+        raw_rows = (await session.execute(stmt)).all()
+        materialized_rows = [
+            (
+                log_row.model,
+                log_row.requested_service_tier or log_row.service_tier,
+                log_row.actual_service_tier,
+                int(log_row.input_tokens or 0),
+                int(log_row.output_tokens or 0),
+                int(log_row.cached_input_tokens or 0),
+                int(log_row.reasoning_tokens or 0),
+                log_row.account_id,
+                email,
+                log_row.plan_type or account_plan_type,
+            )
+            for log_row, email, account_plan_type in raw_rows
+        ]
+
+    models_seen: list[str] = []
+    req_tiers_seen: list[str] = []
+    act_tiers_seen: list[str] = []
+    input_tokens = 0
+    output_tokens = 0
+    cached_input_tokens = 0
+    reasoning_tokens = 0
+    per_account: dict[str, tuple[str | None, str | None, int, list[str], list[str]]] = {}
+
+    for (
+        row_model,
+        req_tier,
+        act_tier,
+        in_tok,
+        out_tok,
+        cached_tok,
+        reas_tok,
+        acc_id_val,
+        email,
+        plan_val,
+    ) in materialized_rows:
+        if row_model and row_model not in models_seen:
+            models_seen.append(row_model)
+        if req_tier and req_tier not in req_tiers_seen:
+            req_tiers_seen.append(req_tier)
+        if act_tier and act_tier not in act_tiers_seen:
+            act_tiers_seen.append(act_tier)
+        input_tokens += in_tok
+        output_tokens += out_tok
+        cached_input_tokens += cached_tok
+        reasoning_tokens += reas_tok
+        if acc_id_val:
+            prev = per_account.get(acc_id_val)
+            if prev is None:
+                r_list = [req_tier] if req_tier else []
+                a_list = [act_tier] if act_tier else []
+                per_account[acc_id_val] = (email, plan_val, 1, r_list, a_list)
+            else:
+                p_email, p_plan, p_count, p_req, p_act = prev
+                if req_tier and req_tier not in p_req:
+                    p_req.append(req_tier)
+                if act_tier and act_tier not in p_act:
+                    p_act.append(act_tier)
+                per_account[acc_id_val] = (
+                    p_email or email,
+                    p_plan or plan_val,
+                    p_count + 1,
+                    p_req,
+                    p_act,
+                )
+
+    routed_items = [
+        ProxySessionRoutedAccountItem(
+            account_id=acc_id,
+            email=acc_email,
+            plan_type=acc_plan,
+            request_count=acc_count,
+            requested_service_tiers=acc_req_tiers,
+            actual_service_tiers=acc_act_tiers,
+        )
+        for acc_id, (acc_email, acc_plan, acc_count, acc_req_tiers, acc_act_tiers) in per_account.items()
+    ]
+    return ProxySessionRoutingSummaryResponse(
+        session_id=cleaned_session_id,
+        request_count=len(materialized_rows),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=cached_input_tokens,
+        reasoning_tokens=reasoning_tokens,
+        models=models_seen,
+        requested_service_tiers=req_tiers_seen,
+        actual_service_tiers=act_tiers_seen,
+        routed_accounts=routed_items,
+    )
+
+
+async def _native_startup_feedback(
+    stream: AsyncIterator[str], *, grace_seconds: float = 3.0, interval_seconds: float = 15.0
+) -> AsyncIterator[str]:
+    """Keep one first-event read alive and preserve HTTP errors until the first heartbeat."""
+    pending = asyncio.ensure_future(anext(stream))
+    committed = False
+    heartbeat: dict[str, JsonValue] = {"type": "codex.keepalive"}
+
+    async def close_pending() -> None:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await _close_async_iterator(stream)
+
+    try:
+        while not pending.done():
+            await asyncio.wait({pending}, timeout=interval_seconds if committed else grace_seconds)
+            if not pending.done():
+                committed = True
+                yield format_sse_event(heartbeat)
+        try:
+            first = pending.result()
+        except StopAsyncIteration:
+            return
+        except ProxyResponseError as exc:
+            if not committed:
+                raise
+            error = exc.payload["error"]
+            yield format_sse_event(
+                response_failed_event(
+                    error.get("code") or "upstream_unavailable",
+                    error.get("message") or "Upstream startup failed",
+                    error.get("type") or "server_error",
+                    error_param=error.get("param"),
+                )
+            )
+            yield "data: [DONE]\n\n"
+            return
+        yield first
+        async for line in stream:
+            yield line
+    finally:
+        await _await_shielded_cleanup(close_pending(), label="native Responses startup close")
 
 
 async def _prepend_first(first: str | None, stream: AsyncIterator[str]) -> AsyncIterator[str]:

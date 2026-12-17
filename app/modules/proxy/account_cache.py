@@ -12,7 +12,9 @@ if TYPE_CHECKING:
 _AssignedAccountsKey = tuple[str, ...] | None
 _GroupsKey = tuple[str, ...] | None
 _PreferredGroupsKey = tuple[tuple[str, int], ...] | None
-_CacheKey = tuple[str | None, str | None, _AssignedAccountsKey, _GroupsKey, _PreferredGroupsKey, bool]
+_LegacyCacheKey = tuple[str | None, str | None, _AssignedAccountsKey, _GroupsKey, _PreferredGroupsKey, bool]
+_TieredCacheKey = tuple[str | None, str | None, _AssignedAccountsKey, _GroupsKey, _PreferredGroupsKey, bool, str]
+_CacheKey = _LegacyCacheKey | _TieredCacheKey
 
 
 @dataclass(slots=True)

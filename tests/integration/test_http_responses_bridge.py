@@ -21,7 +21,7 @@ from sqlalchemy import select
 import app.modules.proxy.service as proxy_module
 from app.core.config.settings import Settings
 from app.core.utils.request_id import reset_request_id, set_request_id
-from app.db.models import Account, AccountStatus, DashboardSettings
+from app.db.models import ACCOUNT_PROVIDER_OPENAI_OAUTH, Account, AccountStatus, DashboardSettings
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import api as proxy_api_module
@@ -1331,7 +1331,7 @@ def _make_dummy_bridge_session(session_key: proxy_module._HTTPBridgeSessionKey) 
         key=session_key,
         headers={},
         affinity=proxy_module._AffinityPolicy(key=session_key.affinity_key),
-        account=cast(Any, SimpleNamespace(id=None, status=AccountStatus.ACTIVE)),
+        account=Account(status=AccountStatus.ACTIVE, plan_type="plus", provider_kind=ACCOUNT_PROVIDER_OPENAI_OAUTH),
         request_model="gpt-5.4",
         upstream=cast(Any, SimpleNamespace(close=_close)),
         upstream_control=proxy_module._WebSocketUpstreamControl(),

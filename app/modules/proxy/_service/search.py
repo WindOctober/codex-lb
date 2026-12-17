@@ -27,6 +27,7 @@ from app.modules.proxy._service.support import (
     _routing_strategy,
 )
 from app.modules.proxy._service.upstream_account import (
+    _account_codex_installation_id,
     _account_upstream_base_url,
     _account_upstream_wire_api,
     _upstream_account_header_value,
@@ -127,6 +128,7 @@ class _SearchRuntimeService(Protocol):
         base_url: str | None,
         wire_api: str,
         timeout_seconds: float,
+        codex_installation_id: str | None = None,
     ) -> CodexSearchResponse: ...
 
 
@@ -384,6 +386,7 @@ class _SearchRuntimeMixin:
                                 base_url=_account_upstream_base_url(account),
                                 wire_api=wire_api,
                                 timeout_seconds=attempt_timeout_seconds,
+                                codex_installation_id=_account_codex_installation_id(account),
                             ),
                             timeout_seconds=attempt_timeout_seconds,
                             tasks=self._search_background_tasks,

@@ -435,6 +435,7 @@ class _HTTPBridgeStreamService(Protocol):
         preferred_account_id: str | None = None,
         trace_request_id: str | None = None,
         request_deadline_at: float | None = None,
+        request_service_tier: str | None = None,
     ) -> _HTTPBridgeSession: ...
 
     @overload
@@ -462,6 +463,7 @@ class _HTTPBridgeStreamService(Protocol):
         preferred_account_id: str | None = None,
         trace_request_id: str | None = None,
         request_deadline_at: float | None = None,
+        request_service_tier: str | None = None,
     ) -> _HTTPBridgeSession | _HTTPBridgeOwnerForward: ...
 
     def _forward_http_bridge_request_to_owner(
@@ -988,6 +990,7 @@ class _HTTPBridgeStreamMixin:
                     preferred_account_id=request_state.preferred_account_id,
                     trace_request_id=request_state.request_id,
                     request_deadline_at=request_state.request_deadline_at,
+                    request_service_tier=effective_payload.service_tier,
                 )
             )
             session_or_forward_task.add_done_callback(_retrieve_http_bridge_session_task_exception)
@@ -1183,6 +1186,7 @@ class _HTTPBridgeStreamMixin:
                     request_stage="reattach",
                     preferred_account_id=request_state.preferred_account_id,
                     request_deadline_at=request_state.request_deadline_at,
+                    request_service_tier=effective_payload.service_tier,
                 )
                 _record_bridge_reattach(
                     path="owner_forward_fail"
@@ -1618,6 +1622,7 @@ class _HTTPBridgeStreamMixin:
                 request_stage=retry_request_stage,
                 preferred_account_id=retry_preferred_account_id,
                 request_deadline_at=request_state.request_deadline_at,
+                request_service_tier=retry_payload.service_tier,
             )
             _ensure_request_budget_remaining(
                 request_state,

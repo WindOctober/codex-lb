@@ -149,8 +149,10 @@ class _FakeService(_UpstreamWebSocketRuntimeMixin):
         base_url: str | None,
         wire_api: str,
         cleanup_tasks: set[asyncio.Task[None]],
+        codex_installation_id: str | None = None,
     ) -> UpstreamResponsesWebSocket:
         assert cleanup_tasks is not None
+        _ = codex_installation_id
         return await _FakeService._active_factory.connect(
             headers,
             access_token,

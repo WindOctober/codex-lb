@@ -41,7 +41,7 @@ An HTTP bridge startup failure MUST be reported through the request's applicable
 
 ### Requirement: Direct stream success requires upstream terminal evidence
 
-The service MUST persist a direct Responses attempt as successful only after observing an authoritative successful upstream terminal event. A direct stream that ends before any upstream terminal event MUST be persisted as non-success with a bounded cause: `request_superseded` for same-key replacement, `downstream_cancelled` for downstream abandonment, or `stream_incomplete` for clean upstream EOF. Once an upstream response ID has been observed, the attempt log MUST retain that response ID on a later pre-terminal cancellation.
+Direct Responses attempts MUST record success only after an authoritative upstream success event. Before a terminal event the service MUST record same-key replacement as `request_superseded`, downstream abandonment as `downstream_cancelled` and clean upstream EOF as `stream_incomplete`. On cancellation the log MUST retain any observed upstream response ID.
 
 #### Scenario: Same-turn replacement is not logged as empty success
 
@@ -110,3 +110,89 @@ the raw provider error message through this diagnostic path.
 - **WHEN** a provider code or type is missing, overlong, or contains characters outside the safe
   diagnostic token grammar
 - **THEN** the internal diagnostic uses a missing marker or hash token instead of the raw value
+
+### Requirement: Direct HTTP transport timing
+Direct Responses over HTTP MUST record the actual egress, correlation ID, pool reuse, connection, request body submission, response headers, first body chunk and first SSE event timings when observed. Timing records MUST exclude payloads, proxy URLs and credentials.
+
+#### Scenario: Tool-only response
+- **WHEN** an HTTP stream produces events without a text delta
+- **THEN** the timing record still reports the observed phases and body size
+
+#### Scenario: Early abort
+- **WHEN** a direct HTTP attempt ends before an event
+- **THEN** unavailable phases remain distinguishable from zero latency
+
+### Requirement: Interactive upstream efficiency
+The shared HTTP client SHALL retain eligible idle connections for 90 seconds and cache DNS results for 300 seconds. JSON encoding SHALL preserve input content using compact UTF-8.
+
+#### Scenario: Repeated turns
+- **WHEN** consecutive requests target an available reusable connection
+- **THEN** the second request can reuse it without dropping conversation history
+
+### Requirement: Stable latency-aware auto egress
+Auto mode SHALL use consecutive paired probe results and recent successful Responses transport samples to prefer a consistently faster healthy route subject to cooldown. Fixed routes MUST ignore this preference.
+
+#### Scenario: Transient latency
+- **WHEN** a single probe is slow
+- **THEN** the active route remains unchanged with default settings
+
+#### Scenario: Persistent latency
+- **WHEN** a healthy alternative maintains a significant advantage across the configured streak and cooldown has elapsed
+- **THEN** new requests use the alternative without replaying active streams
+
+### Requirement: Native HTTP startup feedback
+A slow native Codex HTTP startup SHALL produce a bounded-interval heartbeat without synthesizing model output. The proxy MUST retain early HTTP failures and convert post-commit startup failures into terminal SSE errors.
+
+#### Scenario: Slow first event
+- **WHEN** the native request is still pending after the grace period
+- **THEN** the stream sends a keepalive while preserving the single pending read
+
+#### Scenario: Client disconnects
+- **WHEN** the client leaves during startup
+- **THEN** the pending read is cancelled and closed
+
+### Requirement: Fixed per-account upstream proxy
+When a ChatGPT account ID is mapped to a local HTTP proxy port, account-scoped Responses, WebSocket, compact, search, transcription, model discovery, usage and token refresh requests using the managed clients MUST use that port. Assignments SHALL take precedence over global automatic selection and MUST NOT change the global route score. An unavailable pinned port MUST NOT cause a direct retry for that account. Requests without a binding SHALL retain global selection.
+
+#### Scenario: Two accounts share a node
+- **WHEN** two IDs share a port and a third ID has a distinct port
+- **THEN** concurrent requests use their own account binding independent of inbound headers and the global selector
+
+#### Scenario: Verify the actual route
+- **WHEN** a pinned HTTP Responses attempt emits its timing record
+- **THEN** it identifies the bound local port without including the account ID or credentials
+
+### Requirement: Direct Responses attempts retain safe failure context
+
+Direct HTTP Responses logs MUST correlate local traces with a stable digest of supplied turn IDs and bounded upstream request IDs when returned. Distinguish HTTP rejection from SSE failure. Keep provider code and type separate, with message fingerprint, phase, elapsed time and previous event if available. Logs MUST exclude bodies, credentials, raw turn IDs and free-form provider messages. Diagnostics MUST preserve public responses, routing and retries.
+
+#### Scenario: A stream fails before text
+
+- **WHEN** an HTTP 200 stream emits a created event then a failed event with only an error type
+- **THEN** request history and the terminal log identify the failure before text, the previous event, the type and a missing code without inferring a policy
+
+#### Scenario: The client sends another request in the same turn
+
+- **WHEN** a later request uses the same turn ID and completes
+- **THEN** both attempts can be found by one turn digest with independent local request IDs and outcomes
+
+#### Scenario: Failure before SSE
+
+- **WHEN** the provider rejects the HTTP request with an error status
+- **THEN** the diagnostic identifies the HTTP status and does not report a synthetic SSE failure as an upstream event
+
+#### Scenario: No upstream request header
+
+- **WHEN** an upstream response omits X-Request-ID
+- **THEN** the upstream request ID stays missing and the diagnostic separately reports a bounded CF-Ray and hashed SSE response ID when present
+
+### Requirement: Bounded retry of a reset pinned HTTP connection
+Managed HTTP Responses requests on a pinned account port SHALL retry a transient connection reset once on the same port only when transport tracing confirms connection creation began but did not finish and no request headers or body were submitted. Both attempts MUST share the original deadline. The retry MUST preserve routing, account, payload and circuit breaker checks and log the local request identifier, port and elapsed time without request content.
+
+#### Scenario: Connection reset during TLS setup
+- **WHEN** a pinned connection is reset before submission with at least one second of budget remaining
+- **THEN** one new attempt uses the same listener within the original budget and the caller receives only the final result
+
+#### Scenario: No replay
+- **WHEN** the connection already succeeded, any submission occurred, the error involves certificate validation, the request is cancelled, the budget is too short or the retry already failed
+- **THEN** the service performs no further connection retry under this rule

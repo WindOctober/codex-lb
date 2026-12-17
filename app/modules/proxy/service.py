@@ -28,6 +28,7 @@ from app.core.clients.proxy_websocket import (
     UpstreamResponsesWebSocket,
     connect_responses_websocket,
 )
+from app.core.clients.response_diagnostics import ResponseDiagnostics
 from app.core.config.settings import Settings, get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
@@ -384,6 +385,10 @@ from app.modules.proxy._service.transport_policy import _http_upstream_transport
 from app.modules.proxy._service.upstream_account import (
     _websocket_disabled_for_account as _websocket_disabled_for_account,
 )
+from app.modules.proxy._service.upstream_account import (
+    current_request_scoped_account_ids,
+    effective_scoped_account_ids,
+)
 from app.modules.proxy._service.upstream_websocket import _UpstreamWebSocketRuntimeMixin
 from app.modules.proxy._service.websocket.connection import _WebSocketConnectionMixin
 from app.modules.proxy._service.websocket.events import (
@@ -404,6 +409,7 @@ from app.modules.proxy._service.websocket.relay import (
 )
 from app.modules.proxy._service.websocket.relay import _WebSocketRelayMixin
 from app.modules.proxy.account_concurrency import AccountModelConcurrencyLimiter
+from app.modules.proxy.account_targeting import apply_scope_to_api_key
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup,
     DurableBridgeSessionCoordinator,
@@ -652,6 +658,7 @@ def _http_bridge_session_reusable_for_request(
     incoming_turn_state: str | None,
     previous_response_id: str | None,
     request_model: str | None,
+    request_service_tier: str | None = None,
     required_upstream_wire_api: str | None = None,
     incoming_affinity: _AffinityPolicy | None = None,
 ) -> bool:
@@ -661,6 +668,7 @@ def _http_bridge_session_reusable_for_request(
         incoming_turn_state=incoming_turn_state,
         previous_response_id=previous_response_id,
         request_model=request_model,
+        request_service_tier=request_service_tier,
         required_upstream_wire_api=required_upstream_wire_api,
         incoming_affinity=incoming_affinity,
         model_registry=get_model_registry(),
@@ -794,7 +802,11 @@ class ProxyService(
         *,
         base_url: str | None,
         wire_api: str,
+        codex_installation_id: str | None = None,
     ) -> CompactResponsePayload:
+        optional_kwargs: dict[str, object] = {"base_url": base_url, "wire_api": wire_api}
+        if codex_installation_id is not None:
+            optional_kwargs["codex_installation_id"] = codex_installation_id
         return cast(
             CompactResponsePayload,
             await _call_with_supported_optional_kwargs(
@@ -803,7 +815,7 @@ class ProxyService(
                 headers,
                 access_token,
                 account_id,
-                optional_kwargs={"base_url": base_url, "wire_api": wire_api},
+                optional_kwargs=optional_kwargs,
             ),
         )
 
@@ -817,15 +829,24 @@ class ProxyService(
         base_url: str | None,
         wire_api: str,
         timeout_seconds: float,
+        codex_installation_id: str | None = None,
     ) -> CodexSearchResponse:
-        return await core_search_codex(
-            payload,
-            headers,
-            access_token,
-            account_id,
-            base_url=base_url,
-            wire_api=wire_api,
-            timeout_seconds=timeout_seconds,
+        optional_kwargs: dict[str, object] = {}
+        if codex_installation_id is not None:
+            optional_kwargs["codex_installation_id"] = codex_installation_id
+        return cast(
+            CodexSearchResponse,
+            await _call_with_supported_optional_kwargs(
+                core_search_codex,
+                payload,
+                headers,
+                access_token,
+                account_id,
+                optional_kwargs=optional_kwargs,
+                base_url=base_url,
+                wire_api=wire_api,
+                timeout_seconds=timeout_seconds,
+            ),
         )
 
     @staticmethod
@@ -837,7 +858,14 @@ class ProxyService(
         base_url: str | None,
         wire_api: str,
         cleanup_tasks: set[asyncio.Task[None]],
+        codex_installation_id: str | None = None,
     ) -> UpstreamResponsesWebSocket:
+        optional_kwargs: dict[str, object] = {
+            "cleanup_tasks": cleanup_tasks,
+            "wire_api": wire_api,
+        }
+        if codex_installation_id is not None:
+            optional_kwargs["codex_installation_id"] = codex_installation_id
         return cast(
             UpstreamResponsesWebSocket,
             await _call_with_supported_optional_kwargs(
@@ -845,10 +873,7 @@ class ProxyService(
                 headers,
                 access_token,
                 account_id,
-                optional_kwargs={
-                    "cleanup_tasks": cleanup_tasks,
-                    "wire_api": wire_api,
-                },
+                optional_kwargs=optional_kwargs,
                 base_url=base_url,
             ),
         )
@@ -864,13 +889,19 @@ class ProxyService(
         wire_api: str,
         raise_for_status: bool,
         upstream_stream_transport_override: str | None = None,
+        codex_installation_id: str | None = None,
+        diagnostics: ResponseDiagnostics | None = None,
     ) -> AsyncIterator[str]:
         optional_kwargs: dict[str, object] = {
             "wire_api": wire_api,
             "cleanup_tasks": self._proxy_cleanup_tasks,
         }
+        if diagnostics is not None:
+            optional_kwargs["diagnostics"] = diagnostics
         if upstream_stream_transport_override is not None:
             optional_kwargs["upstream_stream_transport_override"] = upstream_stream_transport_override
+        if codex_installation_id is not None:
+            optional_kwargs["codex_installation_id"] = codex_installation_id
         return core_stream_responses(
             payload,
             headers,
@@ -894,16 +925,25 @@ class ProxyService(
         access_token: str,
         account_id: str | None,
         base_url: str | None,
+        codex_installation_id: str | None = None,
     ) -> dict[str, JsonValue]:
-        return await core_transcribe_audio(
-            audio_bytes,
-            filename=filename,
-            content_type=content_type,
-            prompt=prompt,
-            headers=headers,
-            access_token=access_token,
-            account_id=account_id,
-            base_url=base_url,
+        optional_kwargs: dict[str, object] = {}
+        if codex_installation_id is not None:
+            optional_kwargs["codex_installation_id"] = codex_installation_id
+        return cast(
+            dict[str, JsonValue],
+            await _call_with_supported_optional_kwargs(
+                core_transcribe_audio,
+                audio_bytes,
+                optional_kwargs=optional_kwargs,
+                filename=filename,
+                content_type=content_type,
+                prompt=prompt,
+                headers=headers,
+                access_token=access_token,
+                account_id=account_id,
+                base_url=base_url,
+            ),
         )
 
     @staticmethod
@@ -1076,6 +1116,7 @@ class ProxyService(
         incoming_turn_state: str | None,
         previous_response_id: str | None,
         request_model: str | None,
+        request_service_tier: str | None = None,
         required_upstream_wire_api: str | None = None,
         incoming_affinity: _AffinityPolicy | None = None,
     ) -> bool:
@@ -1085,6 +1126,7 @@ class ProxyService(
             incoming_turn_state=incoming_turn_state,
             previous_response_id=previous_response_id,
             request_model=request_model,
+            request_service_tier=request_service_tier,
             required_upstream_wire_api=required_upstream_wire_api,
             incoming_affinity=incoming_affinity,
         )
@@ -1705,7 +1747,8 @@ class ProxyService(
             async with self._repo_factory() as repos:
                 service = ApiKeysService(repos.api_keys)
                 try:
-                    return await service.get_key_by_id(api_key.id)
+                    refreshed = await service.get_key_by_id(api_key.id)
+                    return apply_scope_to_api_key(refreshed, current_request_scoped_account_ids())
                 except ApiKeyInvalidError as exc:
                     raise ProxyAuthError(str(exc)) from exc
 
@@ -1753,6 +1796,7 @@ class ProxyService(
         prefer_earlier_reset_accounts: bool = False,
         routing_strategy: RoutingStrategy = DEFAULT_ROUTING_STRATEGY,
         model: str | None = None,
+        service_tier: str | None = None,
         additional_limit_name: str | None = None,
         exclude_account_ids: Collection[str] | None = None,
         preferred_account_id: str | None = None,
@@ -1824,6 +1868,7 @@ class ProxyService(
                     prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
                     routing_strategy=routing_strategy,
                     model=model,
+                    service_tier=service_tier,
                     additional_limit_name=additional_limit_name,
                     exclude_account_ids=exclude_account_ids,
                     preferred_account_id=preferred_account_id or legacy_account_id,
@@ -1933,6 +1978,7 @@ class ProxyService(
         prefer_earlier_reset_accounts: bool = False,
         routing_strategy: RoutingStrategy = DEFAULT_ROUTING_STRATEGY,
         model: str | None = None,
+        service_tier: str | None = None,
         additional_limit_name: str | None = None,
         exclude_account_ids: Collection[str] | None = None,
         preferred_account_id: str | None = None,
@@ -1950,11 +1996,7 @@ class ProxyService(
                 "%s request budget exhausted before account selection request_id=%s", kind.title(), request_id
             )
             _raise_proxy_budget_exhausted()
-        scoped_account_ids = (
-            set(api_key.assigned_account_ids)
-            if api_key is not None and api_key.account_assignment_scope_enabled
-            else None
-        )
+        scoped_account_ids = effective_scoped_account_ids(api_key)
         allowed_groups = set(api_key.allowed_groups) if api_key is not None and api_key.allowed_groups else None
         preferred_group_priorities = (
             {preference.group: preference.priority for preference in api_key.preferred_groups}
@@ -2014,6 +2056,7 @@ class ProxyService(
                         prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
                         routing_strategy=routing_strategy,
                         model=model,
+                        service_tier=service_tier,
                         additional_limit_name=additional_limit_name,
                         account_ids={preferred_account_id},
                         allowed_groups=allowed_groups,
@@ -2047,6 +2090,7 @@ class ProxyService(
                     prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
                     routing_strategy=routing_strategy,
                     model=model,
+                    service_tier=service_tier,
                     additional_limit_name=additional_limit_name,
                     account_ids=scoped_account_ids,
                     exclude_account_ids=selection_excluded_account_ids,
@@ -2079,6 +2123,7 @@ class ProxyService(
                         prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
                         routing_strategy=routing_strategy,
                         model=model,
+                        service_tier=service_tier,
                         additional_limit_name=additional_limit_name,
                         account_ids=scoped_account_ids,
                         exclude_account_ids=explicit_excluded_account_ids,

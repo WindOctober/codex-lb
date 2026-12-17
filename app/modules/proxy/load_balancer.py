@@ -30,6 +30,7 @@ from app.core.balancer import (
 from app.core.balancer.types import UpstreamError
 from app.core.config.settings import get_settings
 from app.core.openai.model_registry import get_model_registry
+from app.core.plan_types import account_supports_service_tier, canonicalize_service_tier
 from app.core.resilience.circuit_breaker import are_all_account_circuit_breakers_open
 from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
@@ -76,6 +77,7 @@ _RECOVERABLE_STATUSES = frozenset(
 )
 
 NO_PLAN_SUPPORT_FOR_MODEL = "no_plan_support_for_model"
+NO_PLAN_SUPPORT_FOR_SERVICE_TIER = "no_plan_support_for_service_tier"
 UPSTREAM_CAPABILITY_UNAVAILABLE = "upstream_capability_unavailable"
 ADDITIONAL_QUOTA_DATA_UNAVAILABLE = "additional_quota_data_unavailable"
 NO_ADDITIONAL_QUOTA_ELIGIBLE_ACCOUNTS = "no_additional_quota_eligible_accounts"
@@ -144,6 +146,7 @@ class LoadBalancer:
         prefer_earlier_reset_accounts: bool = False,
         routing_strategy: RoutingStrategy = DEFAULT_ROUTING_STRATEGY,
         model: str | None = None,
+        service_tier: str | None = None,
         additional_limit_name: str | None = None,
         account_ids: Collection[str] | None = None,
         exclude_account_ids: Collection[str] | None = None,
@@ -175,6 +178,7 @@ class LoadBalancer:
         async def load_selection_inputs() -> _SelectionInputs:
             selection_inputs = await self._load_selection_inputs(
                 model=model,
+                service_tier=service_tier,
                 additional_limit_name=additional_limit_name,
                 account_ids=scoped_account_ids,
                 allowed_groups=normalized_allowed_groups,
@@ -591,6 +595,7 @@ class LoadBalancer:
         self,
         *,
         model: str | None = None,
+        service_tier: str | None = None,
         account_ids: Collection[str] | None = None,
         allowed_groups: Collection[str] | None = None,
         required_upstream_wire_api: str | None = None,
@@ -616,6 +621,7 @@ class LoadBalancer:
                 or _accounts_have_explicit_provider_support(accounts, model)
             ):
                 accounts = _filter_accounts_for_model(accounts, model)
+            accounts = _filter_accounts_for_service_tier(accounts, service_tier)
             if required_upstream_wire_api is not None:
                 accounts = [
                     account
@@ -630,6 +636,7 @@ class LoadBalancer:
         self,
         *,
         model: str | None = None,
+        service_tier: str | None = None,
         additional_limit_name: str | None = None,
         account_ids: Collection[str] | None = None,
         exclude_account_ids: Collection[str] | None = None,
@@ -644,6 +651,7 @@ class LoadBalancer:
         normalized_preferred_group_priorities = _normalize_group_priorities(preferred_group_priorities)
         selection_inputs = await self._load_selection_inputs(
             model=model,
+            service_tier=service_tier,
             additional_limit_name=additional_limit_name,
             account_ids=None if account_ids is None else set(account_ids),
             allowed_groups=normalized_allowed_groups,
@@ -688,6 +696,7 @@ class LoadBalancer:
         self,
         *,
         model: str | None,
+        service_tier: str | None = None,
         additional_limit_name: str | None = None,
         account_ids: Collection[str] | None = None,
         allowed_groups: frozenset[str] | None = None,
@@ -696,6 +705,7 @@ class LoadBalancer:
         ignore_five_hour_limit: bool = False,
     ) -> _SelectionInputs:
         needs_primary_drain_scores = routing_strategy == "primary_drain" and not ignore_five_hour_limit
+        canonical_tier = canonicalize_service_tier(service_tier)
         cache_key = (
             model,
             additional_limit_name,
@@ -705,6 +715,7 @@ class LoadBalancer:
             if not preferred_group_priorities
             else tuple(sorted(preferred_group_priorities.items(), key=lambda item: (item[1], item[0]))),
             needs_primary_drain_scores,
+            canonical_tier,
         )
         cached = await self._selection_inputs_cache.get(cache_key)
         if cached is not None:
@@ -783,6 +794,21 @@ class LoadBalancer:
                         _clone_selection_inputs(selection_inputs), key=cache_key, generation=load_generation
                     )
                     return selection_inputs
+            pre_tier_accounts = accounts
+            accounts = _filter_accounts_for_service_tier(pre_tier_accounts, canonical_tier)
+            if pre_tier_accounts and not accounts:
+                selection_inputs = _SelectionInputs(
+                    accounts=[],
+                    latest_primary={},
+                    latest_secondary={},
+                    runtime_accounts=[_clone_account(account) for account in all_accounts],
+                    error_message=f"No accounts with a plan supporting service tier '{canonical_tier}'",
+                    error_code=NO_PLAN_SUPPORT_FOR_SERVICE_TIER,
+                )
+                await self._selection_inputs_cache.set(
+                    _clone_selection_inputs(selection_inputs), key=cache_key, generation=load_generation
+                )
+                return selection_inputs
             if not accounts:
                 selection_inputs = _SelectionInputs(
                     accounts=[],
@@ -2159,8 +2185,24 @@ def _account_group_priority_rank(account: Account, preferred_group_priorities: d
     return min(matches) if matches else 1000000
 
 
+def _filter_accounts_for_service_tier(accounts: list[Account], service_tier: str | None) -> list[Account]:
+    canonical_tier = canonicalize_service_tier(service_tier)
+    if canonical_tier in {"default", "flex"}:
+        return accounts
+    return [
+        account
+        for account in accounts
+        if account_supports_service_tier(
+            account.plan_type,
+            canonical_tier,
+            provider_kind=account.provider_kind,
+        )
+    ]
+
+
 def _filter_accounts_for_model(accounts: list[Account], model: str) -> list[Account]:
-    allowed_plans = get_model_registry().plan_types_for_model(model)
+    registry = get_model_registry()
+    allowed_plans = registry.plan_types_for_model(model)
     explicit_provider_support = _accounts_have_explicit_provider_support(accounts, model)
     filtered: list[Account] = []
     for account in accounts:
@@ -2171,6 +2213,12 @@ def _filter_accounts_for_model(accounts: list[Account], model: str) -> list[Acco
             if supports_model is False:
                 continue
             filtered.append(account)
+            continue
+        get_acct_models = getattr(registry, "get_account_models", None)
+        if callable(get_acct_models) and get_acct_models(account.id) is not None:
+            account_support = registry.account_supports_model(account.id, account.plan_type, model)
+            if account_support is True:
+                filtered.append(account)
             continue
         if explicit_provider_support and not allowed_plans:
             if account.plan_type == "free":

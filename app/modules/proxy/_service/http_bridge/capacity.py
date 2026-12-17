@@ -40,6 +40,7 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeSessionKey,
     _routing_strategy,
 )
+from app.modules.proxy._service.upstream_account import effective_scoped_account_ids
 from app.modules.proxy.account_concurrency import AccountModelConcurrencyLease
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -427,11 +428,7 @@ class _HTTPBridgeCapacityMixin:
         per_account_limit = max(0, int(settings.proxy_http_bridge_account_model_session_limit))
         if per_account_limit <= 0:
             return None
-        scoped_account_ids = (
-            set(api_key.assigned_account_ids)
-            if api_key is not None and api_key.account_assignment_scope_enabled
-            else None
-        )
+        scoped_account_ids = effective_scoped_account_ids(api_key)
         allowed_groups = set(api_key.allowed_groups) if api_key is not None and api_key.allowed_groups else None
         preferred_group_priorities = (
             {preference.group: preference.priority for preference in api_key.preferred_groups}

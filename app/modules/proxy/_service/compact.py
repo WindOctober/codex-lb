@@ -57,6 +57,7 @@ from app.modules.proxy._service.support import (
     _schedule_tracked_background_task,
 )
 from app.modules.proxy._service.upstream_account import (
+    _account_codex_installation_id,
     _account_upstream_base_url,
     _account_upstream_wire_api,
     _upstream_account_header_value,
@@ -181,6 +182,7 @@ class _CompactRuntimeService(Protocol):
         *,
         base_url: str | None,
         wire_api: str,
+        codex_installation_id: str | None = None,
     ) -> CompactResponsePayload: ...
 
 
@@ -330,6 +332,7 @@ class _CompactRuntimeMixin:
                             account_id,
                             base_url=base_url,
                             wire_api=wire_api,
+                            codex_installation_id=_account_codex_installation_id(target),
                         )
                     finally:
                         create_lease.release()
@@ -352,6 +355,7 @@ class _CompactRuntimeMixin:
                     prefer_earlier_reset_accounts=prefer_earlier_reset,
                     routing_strategy=routing_strategy,
                     model=payload.model,
+                    service_tier=payload.service_tier,
                     exclude_account_ids=excluded_account_ids,
                     required_upstream_wire_api=affinity.required_upstream_wire_api,
                     sticky_tenant_id=affinity.tenant_id,

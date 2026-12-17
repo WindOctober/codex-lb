@@ -16,6 +16,7 @@ from app.core.clients.proxy import (
     ProxyResponseError,
     _is_native_codex_request,
 )
+from app.core.clients.response_diagnostics import ResponseDiagnostics
 from app.core.config.settings import Settings
 from app.core.crypto import TokenEncryptor
 from app.core.errors import response_failed_event
@@ -71,6 +72,7 @@ from app.modules.proxy._service.support import (
 )
 from app.modules.proxy._service.transport_policy import _http_upstream_transport_override
 from app.modules.proxy._service.upstream_account import (
+    _account_codex_installation_id,
     _account_upstream_base_url,
     _account_upstream_wire_api,
     _upstream_account_header_value,
@@ -91,6 +93,7 @@ from app.modules.proxy.repo_bundle import ProxyRepoFactory
 from app.modules.proxy.work_admission import AdmissionLease, WorkAdmissionController
 
 logger = logging.getLogger("app.modules.proxy.service")
+timing_logger = logging.getLogger("app.core.clients.response_timing")
 
 _STREAM_MAX_ACCOUNT_ATTEMPTS = 3
 _STREAM_TERMINAL_LOG_TIMEOUT_SECONDS = 0.1
@@ -172,7 +175,7 @@ def _log_direct_sse_latency_breakdown(
     first_text_at: float,
     request_transport: str,
 ) -> None:
-    logger.warning(
+    timing_logger.info(
         "direct_sse_latency_breakdown request_id=%s response_id=%s session_id=%s account_id=%s"
         " model=%s transport=%s event_type=%s first_upstream_event_type=%s total_to_first_text_ms=%s"
         " pre_stream_once_local_ms=%s response_create_admission_wait_ms=%s stream_factory_ms=%s"
@@ -298,6 +301,8 @@ class _StreamingService(Protocol):
         wire_api: str,
         raise_for_status: bool,
         upstream_stream_transport_override: str | None = None,
+        codex_installation_id: str | None = None,
+        diagnostics: ResponseDiagnostics | None = None,
     ) -> AsyncIterator[str]: ...
 
     @staticmethod
@@ -928,6 +933,7 @@ class _StreamingMixin:
         if request_transport == _REQUEST_TRANSPORT_HTTP:
             upstream_stream_transport = _http_upstream_transport_override(headers, settings, base_settings)
         had_prompt_cache_key = _prompt_cache_key_from_request_model(payload) is not None
+        route_started = time.monotonic()
         try:
             session_route = await self._resolve_codex_session_route(
                 payload,
@@ -958,6 +964,7 @@ class _StreamingMixin:
             # release task before cancellation leaves the generator.
             transfer_local_terminal_release_ownership()
             raise
+        route_finished = time.monotonic()
         affinity = _sticky_key_for_responses_request(
             payload,
             headers,
@@ -1009,6 +1016,9 @@ class _StreamingMixin:
             # iterator still owns populating ``settlement`` until it unwinds.
             settled = True
             terminal_account = account
+            # A successor no longer needs to wait for DB bookkeeping after a terminal event.
+            if direct_stream_lease is not None:
+                direct_stream_lease.released.set()
 
         def schedule_terminal_finalization() -> None:
             nonlocal terminal_finalization_scheduled
@@ -1053,7 +1063,9 @@ class _StreamingMixin:
             request_id=request_id,
         )
         try:
+            handoff_started = time.monotonic()
             await self._await_direct_stream_handoff(direct_stream_lease)
+            handoff_finished = time.monotonic()
             if direct_stream_lease is not None and direct_stream_lease.superseded.is_set():
                 transfer_local_terminal_release_ownership()
                 self._schedule_terminal_stream_log_before_deadline(
@@ -1124,6 +1136,7 @@ class _StreamingMixin:
                     yield format_sse_event(_proxy_request_timeout_event(request_id))
                     return
                 try:
+                    selection_started = time.monotonic()
                     selection = await self._select_account_with_budget_compatible(
                         deadline,
                         request_id=request_id,
@@ -1137,6 +1150,7 @@ class _StreamingMixin:
                         prefer_earlier_reset_accounts=prefer_earlier_reset,
                         routing_strategy=routing_strategy,
                         model=payload.model,
+                        service_tier=payload.service_tier,
                         exclude_account_ids=excluded_account_ids,
                         preferred_account_id=preferred_account_id,
                         required_upstream_wire_api=affinity.required_upstream_wire_api,
@@ -1144,6 +1158,7 @@ class _StreamingMixin:
                         codex_session_policy_id=affinity.session_policy_id,
                         codex_turn_risk_verdict=affinity.turn_risk_verdict,
                     )
+                    selection_finished = time.monotonic()
                 except ProxyResponseError as exc:
                     error = _parse_openai_error(exc.payload)
                     error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
@@ -1314,7 +1329,20 @@ class _StreamingMixin:
                         yield format_sse_event(_proxy_request_timeout_event(request_id))
                         return
                     try:
+                        freshness_started = time.monotonic()
                         account = await self._ensure_fresh_with_budget(account, timeout_seconds=remaining_budget)
+                        timing_logger.info(
+                            "responses_local_timing request_id=%s attempt=%s preflight_ms=%s route_ms=%s "
+                            "handoff_ms=%s selection_ms=%s freshness_ms=%s elapsed_ms=%s",
+                            request_id,
+                            attempt + 1,
+                            _elapsed_ms(start, route_started),
+                            _elapsed_ms(route_started, route_finished),
+                            _elapsed_ms(handoff_started, handoff_finished),
+                            _elapsed_ms(selection_started, selection_finished),
+                            _elapsed_ms(freshness_started, time.monotonic()),
+                            _elapsed_ms(start, time.monotonic()),
+                        )
                     except (aiohttp.ClientError, asyncio.TimeoutError):
                         logger.warning(
                             "Stream refresh/connect failed request_id=%s attempt=%s account_id=%s",
@@ -1812,6 +1840,7 @@ class _StreamingMixin:
         error_code = None
         error_message = None
         response_id = request_id
+        diagnostics = ResponseDiagnostics.from_headers(headers)
         usage = None
         saw_text_delta = False
         latency_first_token_ms: int | None = None
@@ -1885,8 +1914,10 @@ class _StreamingMixin:
                 account_id,
                 base_url=base_url,
                 wire_api=wire_api,
+                diagnostics=diagnostics,
                 raise_for_status=True,
                 upstream_stream_transport_override=upstream_stream_transport,
+                codex_installation_id=_account_codex_installation_id(account),
             )
             direct_stream_created_at = time.monotonic()
             iterator = stream.__aiter__()
@@ -2391,7 +2422,7 @@ class _StreamingMixin:
                             latency_ms=int((time.monotonic() - start) * 1000),
                             status=status,
                             error_code=error_code,
-                            error_message=error_message,
+                            error_message=diagnostics.history_message(error_message),
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                             cached_input_tokens=cached_input_tokens,

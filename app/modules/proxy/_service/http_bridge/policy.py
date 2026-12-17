@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from typing import Literal, Protocol
 
 from app.core.openai.model_registry import get_model_registry
+from app.core.plan_types import account_supports_service_tier
 from app.core.resilience.overload import is_local_overload_error_code
 from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AccountStatus
 from app.modules.api_keys.service import ApiKeyData
@@ -28,6 +29,8 @@ _HTTP_BRIDGE_ACCOUNT_SELECTION_RECLAIM_MESSAGES = frozenset({"No available accou
 
 
 class _ModelPlanRegistry(Protocol):
+    def account_supports_model(self, account_id: str, plan_type: str, slug: str) -> bool | None: ...
+
     def plan_types_for_model(self, slug: str) -> frozenset[str] | None: ...
 
 
@@ -124,6 +127,7 @@ def _http_bridge_session_reusable_for_request(
     incoming_turn_state: str | None,
     previous_response_id: str | None,
     request_model: str | None,
+    request_service_tier: str | None = None,
     required_upstream_wire_api: str | None = None,
     incoming_affinity: _AffinityPolicy | None = None,
     model_registry: _ModelPlanRegistry | None = None,
@@ -134,6 +138,12 @@ def _http_bridge_session_reusable_for_request(
     ):
         return False
     if not _account_supports_required_upstream_wire_api(session.account, required_upstream_wire_api):
+        return False
+    if request_service_tier is not None and not account_supports_service_tier(
+        session.account.plan_type,
+        request_service_tier,
+        provider_kind=session.account.provider_kind,
+    ):
         return False
     if not _http_bridge_session_account_supports_request_model(
         session,
@@ -205,6 +215,10 @@ def _account_supports_http_bridge_request_model(
     if plan_type is None:
         return True
     registry = model_registry if model_registry is not None else get_model_registry()
+    get_acct_models = getattr(registry, "get_account_models", None)
+    account_id = getattr(account, "id", None)
+    if callable(get_acct_models) and isinstance(account_id, str) and get_acct_models(account_id) is not None:
+        return bool(registry.account_supports_model(account_id, plan_type, request_model))
     allowed_plans = registry.plan_types_for_model(request_model)
     return allowed_plans is None or plan_type in allowed_plans
 

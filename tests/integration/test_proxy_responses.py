@@ -642,7 +642,9 @@ async def test_v1_responses_without_http_bridge_websocket_upstream_slims_histori
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _SettingsCache())
     monkeypatch.setattr(proxy_client_module, "get_settings", lambda: _CoreProxySettings())
     monkeypatch.setattr(proxy_client_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", 64, raising=False)
-    monkeypatch.setattr(proxy_client_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", 640, raising=False)
+    # The selected account also contributes its installation ID to client_metadata.
+    max_bytes = 640 + len(',"client_metadata":{"x-codex-installation-id":"00000000-0000-0000-0000-000000000000"}')
+    monkeypatch.setattr(proxy_client_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", max_bytes, raising=False)
     monkeypatch.setattr(proxy_client_module, "_open_upstream_websocket", fake_open_upstream_websocket)
 
     response = await async_client.post(
@@ -674,6 +676,7 @@ async def test_v1_responses_without_http_bridge_websocket_upstream_slims_histori
     assert response.status_code == 200
     assert response.json()["id"] == "resp_http_stream_slim"
     assert fake_upstream.sent_json
+    assert len(json.dumps(fake_upstream.sent_json[0], separators=(",", ":")).encode()) <= max_bytes
     request_input = fake_upstream.sent_json[0]["input"]
     assert isinstance(request_input, list)
     tool_input = cast(dict[str, object], request_input[1])
