@@ -31,6 +31,7 @@ from app.db.models import (
     RequestLog,
     StickySession,
     UsageHistory,
+    new_codex_installation_id,
 )
 from app.modules.accounts.quality_repository import QualityRepository
 
@@ -322,6 +323,8 @@ class AccountsRepository:
                 await self._session.refresh(existing_by_email)
                 return existing_by_email
 
+        if not account.codex_installation_id:
+            account.codex_installation_id = new_codex_installation_id()
         self._session.add(account)
         await self._session.commit()
         await self._session.refresh(account)
@@ -351,6 +354,8 @@ class AccountsRepository:
             existing_by_id = await self._session.get(Account, account.id)
             if existing_by_id is not None:
                 raise AccountIdentityConflictError(account.email)
+            if not account.codex_installation_id:
+                account.codex_installation_id = new_codex_installation_id()
             self._session.add(account)
             await self._session.commit()
             await self._session.refresh(account)
@@ -804,6 +809,8 @@ def _is_duckcoding_account(account: Account) -> bool:
 
 def _apply_account_updates(target: Account, source: Account) -> None:
     target.chatgpt_account_id = source.chatgpt_account_id
+    if not target.codex_installation_id:
+        target.codex_installation_id = source.codex_installation_id or new_codex_installation_id()
     target.email = source.email
     target.plan_type = source.plan_type
     if source.provider_kind is not None:
@@ -833,6 +840,8 @@ def _apply_account_updates(target: Account, source: Account) -> None:
 
 def _apply_openai_reauth_updates(target: Account, source: Account) -> None:
     target.chatgpt_account_id = source.chatgpt_account_id
+    if not target.codex_installation_id:
+        target.codex_installation_id = source.codex_installation_id or new_codex_installation_id()
     target.email = source.email
     target.plan_type = source.plan_type
     target.provider_kind = ACCOUNT_PROVIDER_OPENAI_OAUTH
@@ -863,6 +872,8 @@ def _choose_openai_reauth_target(accounts: list[Account], *, incoming_account_id
 
 
 def _merge_local_account_metadata(target: Account, source: Account) -> None:
+    if not target.codex_installation_id:
+        target.codex_installation_id = source.codex_installation_id or new_codex_installation_id()
     target.kyc_enabled = bool(getattr(target, "kyc_enabled", False) or getattr(source, "kyc_enabled", False))
     target.fast_service_tier_enabled = bool(
         getattr(target, "fast_service_tier_enabled", False) or getattr(source, "fast_service_tier_enabled", False)

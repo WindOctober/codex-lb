@@ -37,6 +37,10 @@ def _enum_values(enum_cls: type[Enum]) -> list[str]:
     return [str(member.value) for member in enum_cls]
 
 
+def new_codex_installation_id() -> str:
+    return str(uuid.uuid4())
+
+
 class AccountStatus(str, Enum):
     ACTIVE = "active"
     RATE_LIMITED = "rate_limited"
@@ -112,6 +116,11 @@ class Account(Base):
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     chatgpt_account_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    codex_installation_id: Mapped[str] = mapped_column(
+        String,
+        default=new_codex_installation_id,
+        nullable=False,
+    )
     email: Mapped[str] = mapped_column(String, nullable=False)
     plan_type: Mapped[str] = mapped_column(String, nullable=False)
     provider_kind: Mapped[str] = mapped_column(
@@ -1353,3 +1362,32 @@ Index(
     AdditionalUsageHistory.account_id,
     AdditionalUsageHistory.recorded_at,
 )
+
+
+class DiscoveredModel(Base):
+    __tablename__ = "discovered_models"
+
+    slug: Mapped[str] = mapped_column(String, primary_key=True)
+    display_name: Mapped[str] = mapped_column(String, nullable=False)
+    visibility: Mapped[str] = mapped_column(String, default="list", server_default=text("'list'"), nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    service_tiers_json: Mapped[str] = mapped_column(Text, default="[]", server_default=text("'[]'"), nullable=False)
+    minimal_client_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    context_window: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    is_initial_seed: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    last_client_version: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class AccountModelSnapshot(Base):
+    __tablename__ = "account_model_snapshots"
+
+    account_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("accounts.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    models_json: Mapped[str] = mapped_column(Text, default="[]", server_default=text("'[]'"), nullable=False)
+    client_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    refreshed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
