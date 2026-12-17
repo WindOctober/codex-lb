@@ -194,3 +194,83 @@ class DashboardOverviewResponse(DashboardModel):
     trends: MetricsTrends
     depletion_primary: DepletionResponse | None = None
     depletion_secondary: DepletionResponse | None = None
+
+
+class DashboardResetLastEvent(DashboardModel):
+    at: datetime
+    reset_type: Literal["regular", "banked", "full"]
+    label: str
+    summary: str | None = None
+    author: str | None = None
+    source_url: str | None = None
+    last_regular_at: datetime | None = None
+
+
+class DashboardResetUpcomingEstimate(DashboardModel):
+    kind: Literal["scheduled", "watch", "historical_cadence"]
+    is_authoritative: bool
+    signal_level: Literal["confirmed", "strong", "elevated", "reference"]
+    label: str
+    target_at: datetime | None = None
+    reset_type: Literal["regular", "banked", "full"] | None = None
+    window_note: str | None = None
+    summary: str | None = None
+    source_url: str | None = None
+
+
+class DashboardResetSecondaryClock(DashboardModel):
+    label: str
+    schedule_rule: str
+    next_reset_at: datetime
+
+
+class DashboardResetTrackerStats(DashboardModel):
+    total_resets: int | None = None
+    avg_interval_days: float | None = None
+    longest_wait_days: float | None = None
+    pace_per_month: float | None = None
+
+
+class DashboardResetTrackerItem(DashboardModel):
+    provider: Literal["codex", "gemini"]
+    title: str
+    site_url: str
+    status: Literal["ok", "stale", "error"]
+    fetched_at: datetime
+    sources_checked_at: datetime | None = None
+    last_reset: DashboardResetLastEvent | None = None
+    upcoming: DashboardResetUpcomingEstimate | None = None
+    secondary_clock: DashboardResetSecondaryClock | None = None
+    stats: DashboardResetTrackerStats
+    error: str | None = None
+
+
+class DashboardResetTrackersResponse(DashboardModel):
+    fetched_at: datetime
+    codex: DashboardResetTrackerItem
+    gemini: DashboardResetTrackerItem
+
+
+class DashboardDiscoveredModel(DashboardModel):
+    slug: str
+    display_name: str
+    visibility: str = "list"
+    priority: int = 0
+    service_tiers: list[str] = Field(default_factory=list)
+    minimal_client_version: str | None = None
+    context_window: int = 0
+    first_seen_at: datetime | None = None
+    last_seen_at: datetime | None = None
+    is_new: bool = False
+    account_ids: list[str] = Field(default_factory=list)
+    account_emails: list[str] = Field(default_factory=list)
+    plans: list[str] = Field(default_factory=list)
+
+
+class DashboardModelCatalogResponse(DashboardModel):
+    refreshed_at: datetime | None = None
+    client_version: str | None = None
+    auto_refresh_enabled: bool = True
+    refresh_interval_seconds: int = 300
+    new_model_count: int = 0
+    models: list[DashboardDiscoveredModel] = Field(default_factory=list)
