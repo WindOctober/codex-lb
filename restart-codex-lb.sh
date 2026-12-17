@@ -525,6 +525,10 @@ fi
 
 preflight_database
 preflight_host_proxy
+if [[ "$PORT" == "$PRIMARY_BACKEND_PORT" && -f "$ROOT_DIR/var/account-mihomo/config.yaml" ]]; then
+  CODEX_LB_ACCOUNT_PROXY_PORTS="$(config_value CODEX_LB_ACCOUNT_PROXY_PORTS '{}')" \
+    python3 "$ROOT_DIR/scripts/ensure_account_proxies.py"
+fi
 if [[ "$(config_value CODEX_LB_RESTART_PREFLIGHT_ONLY "false")" == "true" ]]; then
   echo "Preflight only; codex-lb was not restarted."
   exit 0
