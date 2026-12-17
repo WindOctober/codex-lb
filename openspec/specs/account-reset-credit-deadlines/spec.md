@@ -67,3 +67,14 @@ The system SHALL allow an authenticated dashboard admin to consume one earned Co
 - **WHEN** upstream reports `no_credit` or `nothing_to_reset`
 - **THEN** the response preserves that outcome
 - **AND** the dashboard does not report a successful reset
+
+#### Scenario: Admin targets a deadline
+
+- **WHEN** an admin supplies a future `expectedExpiresAt` and exactly one available credit expires within five seconds of that timestamp
+- **THEN** the service SHALL select that credit and preserve its identifier when retrying after authentication refresh
+
+#### Scenario: A targeted deadline is missing or ambiguous
+
+- **WHEN** the requested deadline has passed or the available credits do not uniquely match it
+- **THEN** the service SHALL return `no_credit` without consuming another credit
+- **AND** the remaining count SHALL reflect a fresh lookup when available

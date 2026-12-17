@@ -1,23 +1,11 @@
-# Retired one-shot reset monitor
+# Reset-credit selection
 
-The user requested removal of the temporary monitor on 2026-11-13. Its script,
-dedicated tests, logs/PIDs/locks and unsynced active change were removed. The
-manual reset-credit API and account data were not changed. This is withdrawal
-of the temporary automation, not a CLI-validated feature archive.
+The dashboard lists available credits in expiry order with missing deadlines last.
+An explicit consume request without a deadline selects the first entry in that order.
+A caller can send `expectedExpiresAt` to protect a specific credit against changes
+between reading the list and confirming consumption. Timestamps are compared in UTC.
 
-## Duplicate-reset prevention
-
-Account-specific outcomes and credit identifiers belong in local operational
-records, not versioned documentation. Retain any terminal records under
-`var/quota-reset-once/` as evidence, not running automation. Do not discard
-them to rearm an already completed operation.
-
-For example, an acknowledged reset with verified full quota is a completed
-operation; it must not consume another credit when a process restarts. An
-expired monitor that never submitted a request is not evidence of a reset.
-
-## Removal
-
-The cleanup and monitor backup archives were permanently deleted at the user's
-request on 2026-11-13. Removed files cannot be restored from those archives.
-Only the terminal result records and this summary remain; no monitor is running.
+For example, if a credit due at 10:00 disappears while a second one due at 14:00
+remains, a request targeting 10:00 returns `no_credit` and can still report one
+available credit. Retry the same operation with its original idempotency key.
+Keep account identifiers, credit IDs and one-off schedules in local records.

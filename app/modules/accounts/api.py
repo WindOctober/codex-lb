@@ -119,6 +119,7 @@ async def consume_account_rate_limit_reset_credit(
         response = await context.service.consume_rate_limit_reset_credit(
             account_id,
             idempotency_key=payload.idempotency_key if payload else None,
+            expected_expires_at=payload.expected_expires_at if payload else None,
         )
     except AccountResetCreditError as exc:
         raise DashboardBadRequestError(str(exc), code="account_reset_credit_unavailable") from exc

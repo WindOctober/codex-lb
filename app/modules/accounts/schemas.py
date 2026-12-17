@@ -219,6 +219,7 @@ class AccountRateLimitResetCreditsResponse(DashboardModel):
 
 class AccountRateLimitResetConsumeRequest(DashboardModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+    expected_expires_at: datetime | None = None
 
 
 class AccountRateLimitResetConsumeResponse(DashboardModel):

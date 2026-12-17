@@ -5,7 +5,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Mapping, TypedDict, cast
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -36,7 +36,11 @@ from app.core.clients.usage import (
 from app.core.config.settings import get_settings
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import coerce_account_plan_type
-from app.core.usage.models import RateLimitResetConsumePayload, RateLimitResetCreditBankPayload
+from app.core.usage.models import (
+    RateLimitResetConsumePayload,
+    RateLimitResetCreditBankPayload,
+    RateLimitResetCreditPayload,
+)
 from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
 from app.db.models import (
     ACCOUNT_PROVIDER_API_KEY,
@@ -333,13 +337,7 @@ class AccountsService:
             return None
         account = await self._prepare_reset_credit_account(account)
         credits = await self._fetch_rate_limit_reset_credits(account)
-        available_credits = sorted(
-            credits.available_credits,
-            key=lambda credit: (
-                credit.expires_at is None,
-                credit.expires_at.timestamp() if credit.expires_at is not None else 0.0,
-            ),
-        )
+        available_credits = _sort_available_reset_credits(credits.available_credits)
         return AccountRateLimitResetCreditsResponse(
             account_id=account.id,
             available_count=credits.available_count,
@@ -359,12 +357,17 @@ class AccountsService:
         account_id: str,
         *,
         idempotency_key: str | None = None,
+        expected_expires_at: datetime | None = None,
     ) -> AccountRateLimitResetConsumeResponse | None:
         account = await self._repo.get_by_id(account_id)
         if account is None:
             return None
         account = await self._prepare_reset_credit_account(account)
-        result = await self._consume_rate_limit_reset_credit(account, idempotency_key or str(uuid4()))
+        result = await self._consume_rate_limit_reset_credit(
+            account,
+            idempotency_key or str(uuid4()),
+            expected_expires_at=expected_expires_at,
+        )
 
         if result.code in {"reset", "already_redeemed"} and self._usage_updater is not None:
             try:
@@ -378,7 +381,7 @@ class AccountsService:
                 )
 
         available_count: int | None = None
-        if result.code == "no_credit":
+        if result.code == "no_credit" and expected_expires_at is None:
             available_count = 0
         else:
             try:
@@ -613,13 +616,19 @@ class AccountsService:
         self,
         account: Account,
         idempotency_key: str,
+        *,
+        expected_expires_at: datetime | None = None,
     ) -> RateLimitResetConsumePayload:
         credits = await self._fetch_rate_limit_reset_credits(account)
-        available_credit = credits.available_credits[0] if credits.available_credits else None
+        available_credit = _select_reset_credit(
+            credits.available_credits,
+            expected_expires_at=expected_expires_at,
+        )
         if available_credit is None:
             return RateLimitResetConsumePayload(code="no_credit", windows_reset=0)
+        target_credit_id = available_credit.id
         try:
-            return await self._consume_rate_limit_reset_credit_once(account, available_credit.id, idempotency_key)
+            return await self._consume_rate_limit_reset_credit_once(account, target_credit_id, idempotency_key)
         except UsageFetchError as exc:
             if exc.status_code != 401:
                 raise AccountResetCreditError(exc.message) from exc
@@ -630,8 +639,10 @@ class AccountsService:
                 deactivate_on_permanent_error=False,
             )
             refreshed_credits = await self._fetch_rate_limit_reset_credits(refreshed)
-            refreshed_available_credit = (
-                refreshed_credits.available_credits[0] if refreshed_credits.available_credits else None
+            refreshed_available_credit = _select_reset_credit(
+                refreshed_credits.available_credits,
+                expected_expires_at=expected_expires_at,
+                expected_credit_id=target_credit_id,
             )
             if refreshed_available_credit is None:
                 return RateLimitResetConsumePayload(code="no_credit", windows_reset=0)
@@ -828,3 +839,56 @@ def _availability_probe_failure(account: Account) -> _AvailabilityOutcome:
         reason=account.deactivation_reason,
         reset_at=account.reset_at,
     )
+
+
+_RESET_CREDIT_EXPIRY_TOLERANCE_SECONDS = 5.0
+
+
+def _to_utc_aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _sort_available_reset_credits(
+    credits: list[RateLimitResetCreditPayload],
+) -> list[RateLimitResetCreditPayload]:
+    return sorted(
+        credits,
+        key=lambda credit: (
+            credit.expires_at is None,
+            _to_utc_aware(credit.expires_at).timestamp() if credit.expires_at is not None else 0.0,
+        ),
+    )
+
+
+def _select_reset_credit(
+    credits: list[RateLimitResetCreditPayload],
+    *,
+    expected_expires_at: datetime | None = None,
+    expected_credit_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> RateLimitResetCreditPayload | None:
+    sorted_credits = _sort_available_reset_credits(credits)
+    if not sorted_credits:
+        return None
+    if expected_credit_id is not None:
+        sorted_credits = [credit for credit in sorted_credits if credit.id == expected_credit_id]
+        if not sorted_credits:
+            return None
+    if expected_expires_at is None:
+        return sorted_credits[0]
+    expected_utc = _to_utc_aware(expected_expires_at)
+    current_utc = _to_utc_aware(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    if expected_utc <= current_utc:
+        return None
+    matches = [
+        credit
+        for credit in sorted_credits
+        if credit.expires_at is not None
+        and abs((_to_utc_aware(credit.expires_at) - expected_utc).total_seconds())
+        <= _RESET_CREDIT_EXPIRY_TOLERANCE_SECONDS
+    ]
+    if len(matches) != 1:
+        return None
+    return matches[0]
