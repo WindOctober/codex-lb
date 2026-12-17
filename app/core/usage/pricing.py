@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from typing import Mapping
 
@@ -25,6 +26,8 @@ class ModelPrice:
     long_context_cached_input_per_1m: float | None = None
     cache_write_multiplier: float = 1.0
     priority_uses_long_context_rates: bool = False
+    ultrafast_multiplier: float | None = None
+    ultrafast_promotion: tuple[datetime, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,39 @@ def _normalize_usage(usage: UsageTokens | ResponseUsage | None) -> UsageTokens |
 
 
 DEFAULT_PRICING_MODELS: dict[str, ModelPrice] = {
+    "gpt-6.2-astra": ModelPrice(
+        input_per_1m=8.0,
+        cached_input_per_1m=0.4,
+        output_per_1m=40.0,
+        priority_input_per_1m=16.0,
+        priority_cached_input_per_1m=0.8,
+        priority_output_per_1m=80.0,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_1m=16.0,
+        long_context_cached_input_per_1m=0.8,
+        long_context_output_per_1m=60.0,
+        cache_write_multiplier=1.25,
+        priority_uses_long_context_rates=True,
+        ultrafast_multiplier=6.0,
+        # March 1, 2027 midnight Pacific is 08:00 UTC (before daylight saving time).
+        ultrafast_promotion=(datetime(2027, 3, 1, 8, tzinfo=UTC), 3.0),
+    ),
+    "gpt-6.2-sol": ModelPrice(
+        input_per_1m=2.0,
+        cached_input_per_1m=0.1,
+        output_per_1m=10.0,
+        priority_input_per_1m=4.0,
+        priority_cached_input_per_1m=0.2,
+        priority_output_per_1m=20.0,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_1m=4.0,
+        long_context_cached_input_per_1m=0.2,
+        long_context_output_per_1m=15.0,
+        cache_write_multiplier=1.25,
+        priority_uses_long_context_rates=True,
+        ultrafast_multiplier=6.0,
+        ultrafast_promotion=(datetime(2027, 3, 1, 8, tzinfo=UTC), 3.0),
+    ),
     "gpt-6.1-sol": ModelPrice(
         input_per_1m=2.0,
         cached_input_per_1m=0.1,
@@ -332,6 +368,8 @@ DEFAULT_PRICING_MODELS: dict[str, ModelPrice] = {
 }
 
 DEFAULT_MODEL_ALIASES: dict[str, str] = {
+    "gpt-6.2-astra-*": "gpt-6.2-astra",
+    "gpt-6.2-sol-*": "gpt-6.2-sol",
     "gpt-6.1-sol-*": "gpt-6.1-sol",
     "gpt-6-sol-*": "gpt-6-sol",
     "gpt-6-astra-*": "gpt-6-astra",
@@ -474,6 +512,14 @@ def _effective_rates(
             price.long_context_cached_input_per_1m if price.long_context_cached_input_per_1m is not None else input_rate
         )
         output_rate = price.long_context_output_per_1m
+
+    if _normalize_service_tier(service_tier) == "ultrafast" and price.ultrafast_multiplier is not None:
+        multiplier = price.ultrafast_multiplier
+        if price.ultrafast_promotion is not None:
+            ends_at, promotional_multiplier = price.ultrafast_promotion
+            if datetime.now(UTC) < ends_at:
+                multiplier = promotional_multiplier
+        return input_rate * multiplier, cached_rate * multiplier, output_rate * multiplier
 
     return input_rate, cached_rate, output_rate
 

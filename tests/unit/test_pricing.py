@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from unittest.mock import patch
+
 import pytest
 
 from app.core.openai.models import ResponseUsage, ResponseUsageDetails
+from app.core.usage import pricing as pricing_module
 from app.core.usage.pricing import (
     DEFAULT_MODEL_ALIASES,
     DEFAULT_PRICING_MODELS,
@@ -53,13 +57,54 @@ def test_sol_pricing_aliases_do_not_overlap() -> None:
     for alias, canonical, cached_rate in (
         ("gpt-6-sol-2026-09-22", "gpt-6-sol", 0.2),
         ("gpt-6.1-sol-2026-09-29", "gpt-6.1-sol", 0.1),
+        ("gpt-6.2-sol-2026-11-18", "gpt-6.2-sol", 0.1),
+        ("gpt-6.2-astra-2026-11-18", "gpt-6.2-astra", 0.4),
     ):
         resolved = get_pricing_for_model(alias)
         assert resolved is not None
         assert resolved[0] == canonical
         assert resolved[1].cached_input_per_1m == cached_rate
-    for unknown in ("gpt-6-unknown", "gpt-6.1-unknown", "gpt-6.2-sol"):
+    for unknown in ("gpt-6-unknown", "gpt-6.1-unknown", "gpt-6.2-unknown", "gpt-6.3-sol"):
         assert get_pricing_for_model(unknown) is None
+
+
+@pytest.mark.parametrize(("model", "factor"), [("gpt-6.2-sol", 1), ("gpt-6.2-astra", 4)])
+@pytest.mark.parametrize(
+    ("tier", "usage", "sol_cost"),
+    [
+        ("default", UsageTokens(100_000, 1_000), 0.21),
+        (None, UsageTokens(100_000, 1_000, cached_input_tokens=50_000, cache_write_tokens=40_000), 0.135),
+        (None, UsageTokens(272_000, 1_000, cached_input_tokens=272_000), 0.0372),
+        (None, UsageTokens(272_001, 1_000, cached_input_tokens=272_001), 0.0694002),
+        ("priority", UsageTokens(100_000, 1_000), 0.42),
+        ("fast", UsageTokens(300_000, 1_000), 2.43),
+        ("priority", UsageTokens(300_000, 1_000, cached_input_tokens=100_000, cache_write_tokens=40_000), 1.75),
+        ("flex", UsageTokens(100_000, 1_000), 0.21),
+    ],
+)
+def test_gpt62_pricing(model: str, factor: int, tier: str | None, usage: UsageTokens, sol_cost: float) -> None:
+    price = DEFAULT_PRICING_MODELS[model]
+    assert price.flex_input_per_1m is None
+    assert calculate_cost_from_usage(usage, price, service_tier=tier) == pytest.approx(sol_cost * factor)
+
+
+@pytest.mark.parametrize(("model", "factor"), [("gpt-6.2-sol", 1), ("gpt-6.2-astra", 4)])
+@pytest.mark.parametrize(
+    ("now", "multiplier"),
+    [(datetime(2027, 3, 1, 7, 59, 59, tzinfo=UTC), 3), (datetime(2027, 3, 1, 8, tzinfo=UTC), 6)],
+)
+def test_gpt62_ultrafast_promotion(model: str, factor: int, now: datetime, multiplier: int) -> None:
+    price = DEFAULT_PRICING_MODELS[model]
+    with patch.object(pricing_module, "datetime") as clock:
+        clock.now.return_value = now
+        for usage, standard in (
+            (UsageTokens(100_000, 1_000), 0.21),
+            (UsageTokens(300_000, 1_000, cached_input_tokens=100_000, cache_write_tokens=40_000), 0.875),
+        ):
+            assert calculate_cost_from_usage(usage, price, service_tier="ultrafast") == pytest.approx(
+                standard * factor * multiplier
+            )
+            assert calculate_cost_from_usage(usage, price, service_tier="default") == pytest.approx(standard * factor)
 
 
 def test_resolve_model_alias_longest_match():

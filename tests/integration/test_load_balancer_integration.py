@@ -36,7 +36,7 @@ async def _repo_factory() -> AsyncIterator[ProxyRepositories]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"])
+@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-6.2-astra", "gpt-6.2-sol"])
 @pytest.mark.parametrize("blocked_by", [None, "quota", "kyc", "group"])
 async def test_promax_model_and_group_selection_retains_routing_checks(db_setup, model, blocked_by):
     encryptor = TokenEncryptor()

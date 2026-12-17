@@ -96,11 +96,13 @@ def _parse_upstream_model(data: dict[str, JsonValue]) -> UpstreamModel:
 async def fetch_models_for_plan(
     access_token: str,
     account_id: str | None,
+    *,
+    client_version: str | None = None,
 ) -> list[UpstreamModel]:
     settings = get_settings()
     upstream_base = settings.upstream_base_url.rstrip("/")
-    client_version = await get_codex_version_cache().get_version()
-    url = f"{upstream_base}/codex/models?client_version={client_version}"
+    resolved_version = client_version or await get_codex_version_cache().get_version()
+    url = f"{upstream_base}/codex/models?client_version={resolved_version}"
 
     headers: dict[str, str] = {
         "Authorization": f"Bearer {access_token}",
@@ -111,7 +113,7 @@ async def fetch_models_for_plan(
 
     timeout = aiohttp.ClientTimeout(total=_FETCH_TIMEOUT_SECONDS)
     session = get_http_client().session
-    egress = select_upstream_egress()
+    egress = select_upstream_egress(account_id)
 
     async with session.get(url, headers=headers, timeout=timeout, proxy=egress.proxy_url) as resp:
         if resp.status >= 400:

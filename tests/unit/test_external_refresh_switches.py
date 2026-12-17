@@ -23,7 +23,7 @@ def test_external_refresh_switches_default_off(monkeypatch: pytest.MonkeyPatch) 
     settings = get_settings()
 
     assert settings.api_provider_model_refresh_enabled is False
-    assert settings.model_registry_enabled is False
+    assert settings.model_registry_enabled is True
     assert settings.news_refresh_enabled is False
     assert settings.trendradar_refresh_enabled is False
     assert settings.scholar_refresh_enabled is False

@@ -79,6 +79,13 @@ class AccountAvailabilityBreakdown(DashboardModel):
     deactivated: int = 0
 
 
+class AccountAvailableModel(DashboardModel):
+    slug: str
+    display_name: str
+    visibility: str = "list"
+    service_tiers: list[str] = Field(default_factory=list)
+
+
 class AccountSummary(DashboardModel):
     quality: AccountQuality | None = None
     account_id: str
@@ -111,6 +118,8 @@ class AccountSummary(DashboardModel):
     availability: AccountAvailabilityBreakdown | None = None
     deactivation_reason: str | None = None
     auth: AccountAuthStatus | None = None
+    available_models: list[AccountAvailableModel] = Field(default_factory=list)
+    models_refreshed_at: datetime | None = None
 
 
 class AccountsResponse(DashboardModel):

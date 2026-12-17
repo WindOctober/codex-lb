@@ -224,7 +224,7 @@ class Settings(BaseSettings):
     images_host_model: str = "gpt-5.5"
     images_default_model: str = "gpt-image-2"
     images_max_partial_images: int = Field(default=3, ge=0, le=3)
-    model_registry_enabled: bool = False
+    model_registry_enabled: bool = True
     account_quality_monitor_enabled: bool = False
     account_quality_fingerprint_dir: str | None = None
     model_registry_refresh_interval_seconds: int = Field(default=300, gt=0)
@@ -232,7 +232,7 @@ class Settings(BaseSettings):
     news_refresh_enabled: bool = False
     trendradar_refresh_enabled: bool = False
     scholar_refresh_enabled: bool = False
-    model_registry_client_version: str = "0.150.0"
+    model_registry_client_version: str = "0.177.1"
     model_context_window_overrides: Annotated[dict[str, int], NoDecode] = Field(default_factory=dict)
     proxy_unauthenticated_client_cidrs: Annotated[list[str], NoDecode] = Field(default_factory=list)
     firewall_trust_proxy_headers: bool = False

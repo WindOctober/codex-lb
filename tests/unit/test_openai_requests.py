@@ -251,7 +251,10 @@ def test_responses_to_payload_canonicalizes_tool_order_and_object_keys():
     assert list(parameters.keys()) == ["properties", "required", "type"]
 
 
-@pytest.mark.parametrize(("model", "effort"), [("gpt-6-sol", "none"), ("gpt-6.1-sol", "max")])
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    [("gpt-6-sol", "none"), ("gpt-6.1-sol", "max"), ("gpt-6.2-astra", "ultra"), ("gpt-6.2-sol", "low")],
+)
 def test_sol_request_preserves_reasoning_and_cache_controls(model: str, effort: str) -> None:
     payload = ResponsesRequest.model_validate(
         {

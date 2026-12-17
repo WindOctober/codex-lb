@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app.core.openai.model_refresh_scheduler import _group_by_plan
+from app.core.openai.model_refresh_scheduler import _eligible_oauth_accounts
 from app.db.models import ACCOUNT_PROVIDER_API_KEY, ACCOUNT_PROVIDER_OPENAI_OAUTH, Account, AccountStatus
 
 pytestmark = pytest.mark.unit
@@ -36,14 +36,15 @@ def _account(
     )
 
 
-def test_group_by_plan_skips_api_key_providers() -> None:
-    grouped = _group_by_plan(
+def test_eligible_oauth_accounts_skips_api_key_providers() -> None:
+    eligible = _eligible_oauth_accounts(
         [
             _account("oauth_plus"),
+            _account("oauth_plus_2"),
+            _account("no_plan", plan_type=""),
             _account("provider", provider_kind=ACCOUNT_PROVIDER_API_KEY, plan_type="api_key_provider"),
             _account("paused", status=AccountStatus.PAUSED),
         ]
     )
 
-    assert grouped == {"plus": [grouped["plus"][0]]}
-    assert grouped["plus"][0].id == "oauth_plus"
+    assert [account.id for account in eligible] == ["oauth_plus", "oauth_plus_2"]

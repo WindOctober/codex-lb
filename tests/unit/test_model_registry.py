@@ -9,6 +9,8 @@ from app.core.openai.model_registry import ModelRegistry, ReasoningLevel, Upstre
 pytestmark = pytest.mark.unit
 
 BOOTSTRAP_MODEL_SLUGS = {
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
     "gpt-6.1-sol",
     "gpt-6-sol",
     "gpt-6-astra",
@@ -112,7 +114,7 @@ async def test_plan_types_for_model_returns_empty_for_unknown_model():
     result = registry.plan_types_for_model("unknown-model")
     assert result == frozenset()
     assert set(registry.get_models_with_fallback()) == {"model-a"}
-    for slug in ("gpt-6-sol", "gpt-6.1-sol"):
+    for slug in ("gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"):
         assert registry.plan_types_for_model(slug) == frozenset()
 
 
@@ -195,6 +197,33 @@ def test_sol_catalog_metadata(slug: str, display_name: str, efforts: set[str]) -
     assert {level.effort for level in sol.supported_reasoning_levels} == efforts
     assert sol.input_modalities == ("text", "image")
     assert sol.supported_in_api
+    assert registry.prefers_websockets(slug)
+
+
+@pytest.mark.parametrize(
+    ("slug", "context_window", "speed_tiers"),
+    [("gpt-6.2-astra", 272_000, ["fast", "ultrafast"]), ("gpt-6.2-sol", 500_000, ["fast", "ultrafast"])],
+)
+def test_gpt62_catalog_metadata(slug: str, context_window: int, speed_tiers: list[str]) -> None:
+    registry = ModelRegistry()
+    model = registry.get_models_with_fallback()[slug]
+    assert model.context_window == context_window
+    assert model.raw["max_context_window"] == 872_000
+    assert model.default_reasoning_level == "low"
+    assert {level.effort for level in model.supported_reasoning_levels} == {
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+    }
+    assert model.raw["additional_speed_tiers"] == speed_tiers
+    assert model.minimal_client_version == "0.166.0"
+    assert model.input_modalities == ("text", "image")
+    assert model.available_in_plans == EXPECTED_CORE_MODEL_PLANS
+    assert model.supported_in_api
+    assert model.raw["visibility"] == "list"
     assert registry.prefers_websockets(slug)
 
 

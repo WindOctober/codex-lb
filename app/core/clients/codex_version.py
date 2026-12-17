@@ -8,10 +8,12 @@ import aiohttp
 import anyio
 
 from app.core.config.settings import get_settings
+from app.core.egress import select_upstream_egress
 
 logger = logging.getLogger(__name__)
 
 _GITHUB_RELEASES_URL = "https://api.github.com/repos/openai/codex/releases/latest"
+_NPM_LATEST_URL = "https://registry.npmjs.org/@openai/codex/latest"
 _FETCH_TIMEOUT_SECONDS = 10.0
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -57,26 +59,52 @@ class CodexVersionCache:
             self._cached_at = 0.0
 
     async def _fetch_latest_version(self) -> str | None:
+        egress = select_upstream_egress()
+        proxy_kwargs = {"proxy": egress.proxy_url} if egress.proxy_url else {}
+        github_failed = False
         try:
             timeout = aiohttp.ClientTimeout(total=_FETCH_TIMEOUT_SECONDS)
             async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
                 headers = {"Accept": "application/vnd.github+json"}
-                async with session.get(_GITHUB_RELEASES_URL, headers=headers) as resp:
+                async with session.get(_GITHUB_RELEASES_URL, headers=headers, **proxy_kwargs) as resp:
                     if resp.status != 200:
                         logger.warning("GitHub releases API returned HTTP %d", resp.status)
-                        return None
-                    data = await resp.json(content_type=None)
+                        github_failed = True
+                        data = None
+                    else:
+                        data = await resp.json(content_type=None)
         except Exception:
             logger.warning("Failed to fetch latest Codex release from GitHub", exc_info=True)
-            return None
+            github_failed = True
+            data = None
 
-        name = data.get("name") if isinstance(data, dict) else None
-        if not isinstance(name, str) or not _VERSION_RE.match(name):
+        if not github_failed:
+            name = data.get("name") if isinstance(data, dict) else None
+            if isinstance(name, str) and _VERSION_RE.match(name):
+                logger.info("Fetched latest Codex version from GitHub: %s", name)
+                return name
             logger.warning("Unexpected release name from GitHub: %r", name)
             return None
 
-        logger.info("Fetched latest Codex version from GitHub: %s", name)
-        return name
+        try:
+            timeout = aiohttp.ClientTimeout(total=_FETCH_TIMEOUT_SECONDS)
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+                headers = {"Accept": "application/json"}
+                async with session.get(_NPM_LATEST_URL, headers=headers, **proxy_kwargs) as resp:
+                    if resp.status != 200:
+                        logger.warning("npm registry returned HTTP %d for @openai/codex", resp.status)
+                        return None
+                    npm_data = await resp.json(content_type=None)
+        except Exception:
+            logger.warning("Failed to fetch latest Codex version from npm registry", exc_info=True)
+            return None
+
+        version = npm_data.get("version") if isinstance(npm_data, dict) else None
+        if isinstance(version, str) and _VERSION_RE.match(version):
+            logger.info("Fetched latest Codex version from npm: %s", version)
+            return version
+        logger.warning("Unexpected version from npm registry: %r", version)
+        return None
 
 
 _codex_version_cache = CodexVersionCache()

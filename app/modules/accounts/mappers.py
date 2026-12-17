@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -9,6 +10,11 @@ from app.core.account_groups import account_builtin_group_names
 from app.core.account_priorities import account_configured_priority, account_routing_priority, account_routing_tier
 from app.core.auth import DEFAULT_PLAN, extract_id_token_claims
 from app.core.crypto import TokenEncryptor
+from app.core.openai.model_registry import (
+    extract_model_speed_tiers,
+    get_model_registry,
+    model_visibility,
+)
 from app.core.plan_types import coerce_account_plan_type
 from app.core.usage.types import UsageTrendBucket
 from app.core.utils.time import from_epoch_seconds
@@ -16,6 +22,7 @@ from app.db.models import ACCOUNT_PROVIDER_API_KEY, Account, AdditionalUsageHist
 from app.modules.accounts.schemas import (
     AccountAdditionalQuota,
     AccountAuthStatus,
+    AccountAvailableModel,
     AccountQuotaTimelineBucket,
     AccountRequestUsage,
     AccountSummary,
@@ -142,7 +149,56 @@ def _account_to_summary(
         additional_quotas=additional_quotas or [],
         deactivation_reason=account.deactivation_reason,
         auth=auth_status,
+        available_models=_account_available_models(account),
+        models_refreshed_at=_account_models_refreshed_at(account),
     )
+
+
+def _account_available_models(account: Account) -> list[AccountAvailableModel]:
+    if account.provider_kind == ACCOUNT_PROVIDER_API_KEY:
+        raw = account.supported_models_json
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [
+            AccountAvailableModel(slug=item.strip(), display_name=item.strip(), visibility="list", service_tiers=[])
+            for item in parsed
+            if isinstance(item, str) and item.strip()
+        ]
+    registry = get_model_registry()
+    acct_models = registry.get_account_models(account.id)
+    if not acct_models:
+        return []
+    ordered = sorted(
+        acct_models.values(),
+        key=lambda m: (0 if model_visibility(m) == "list" else 1, m.priority, m.slug),
+    )
+    return [
+        AccountAvailableModel(
+            slug=model.slug,
+            display_name=model.display_name or model.slug,
+            visibility=model_visibility(model),
+            service_tiers=list(extract_model_speed_tiers(model)),
+        )
+        for model in ordered
+        if model.supported_in_api
+    ]
+
+
+def _account_models_refreshed_at(account: Account) -> datetime | None:
+    if account.provider_kind == ACCOUNT_PROVIDER_API_KEY:
+        return None
+    refreshed_at = get_model_registry().get_account_refreshed_at(account.id)
+    if refreshed_at is None:
+        return None
+    if refreshed_at.tzinfo is None:
+        return refreshed_at.replace(tzinfo=timezone.utc)
+    return refreshed_at
 
 
 def _effective_usage_windows(
