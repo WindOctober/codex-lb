@@ -36,6 +36,8 @@ PROXY_URL="${MIHOMO_PROXY_URL:-http://127.0.0.1:7897}"
 CONTROLLER_URL="${MIHOMO_CONTROLLER_URL:-http://127.0.0.1:9097}"
 OPENAI_PROBE_URL="${MIHOMO_OPENAI_PROBE_URL:-https://chatgpt.com/}"
 OPENAI_SELECTION="${MIHOMO_OPENAI_SELECTION:-OpenAI-Auto}"
+GOOGLE_GROUP_SELECTION="${MIHOMO_GOOGLE_GROUP_SELECTION:-}"
+GOOGLE_NODE_SELECTION="${MIHOMO_GOOGLE_NODE_SELECTION:-}"
 
 mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PID_FILE")"
 
@@ -84,10 +86,11 @@ print(data.get("secret") or "")
 PY
 }
 
-select_openai_route() {
-  local secret selection_json header_args=()
+select_route() {
+  local group="$1" selection="$2" secret selection_json group_path header_args=()
   secret="$(controller_secret)" || return 1
-  selection_json="$("$ROOT_DIR/.venv/bin/python" -c 'import json, sys; print(json.dumps({"name": sys.argv[1]}))' "$OPENAI_SELECTION")" || return 1
+  selection_json="$("$ROOT_DIR/.venv/bin/python" -c 'import json, sys; print(json.dumps({"name": sys.argv[1]}))' "$selection")" || return 1
+  group_path="$("$ROOT_DIR/.venv/bin/python" -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$group")" || return 1
   if [[ -n "$secret" ]]; then
     header_args=(-H "Authorization: Bearer ${secret}")
   fi
@@ -96,13 +99,22 @@ select_openai_route() {
     -H "Content-Type: application/json" \
     -X PUT \
     --data "$selection_json" \
-    "${CONTROLLER_URL}/proxies/OpenAI" >/dev/null
+    "${CONTROLLER_URL}/proxies/${group_path}" >/dev/null
+}
+
+select_google_route() {
+  [[ -n "$GOOGLE_GROUP_SELECTION" ]] || return 0
+  if [[ -n "$GOOGLE_NODE_SELECTION" ]]; then
+    select_route "$GOOGLE_GROUP_SELECTION" "$GOOGLE_NODE_SELECTION" || return 1
+  fi
+  select_route Google "$GOOGLE_GROUP_SELECTION"
 }
 
 write_runtime_config() {
   "$ROOT_DIR/.venv/bin/python" - "$SOURCE_CONFIG" "$RUNTIME_CONFIG" "$OPENAI_PROBE_URL" <<'PY'
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 
@@ -112,8 +124,12 @@ source = pathlib.Path(sys.argv[1])
 target = pathlib.Path(sys.argv[2])
 probe_url = sys.argv[3]
 data = yaml.safe_load((source if source.exists() else target).read_text()) or {}
+if resolver := os.environ.get("MIHOMO_PROXY_SERVER_NAMESERVER"):
+    data.setdefault("dns", {})["proxy-server-nameserver"] = [resolver]
 data["mixed-port"] = 7897
 data["external-controller"] = "127.0.0.1:9097"
+data["keep-alive-interval"] = 15
+data["keep-alive-idle"] = 15
 data["port"] = 0
 data["socks-port"] = 0
 data.pop("redir-port", None)
@@ -232,10 +248,12 @@ if ! proxy_works; then
   sleep 2
 fi
 
-if ! select_openai_route; then
+if ! select_route OpenAI "$OPENAI_SELECTION"; then
   echo "Mihomo controller rejected OpenAI route selection" >&2
   exit 1
 fi
+
+select_google_route
 
 if ! wait_for_proxy; then
   echo "Mihomo proxy is not healthy at $PROXY_URL for $OPENAI_PROBE_URL" >&2

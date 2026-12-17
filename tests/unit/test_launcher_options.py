@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,8 @@ pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="Bash launc
 
 def _function(path: str, name: str) -> str:
     source = (ROOT / path).read_text()
-    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.MULTILINE | re.DOTALL)
+    closing = r"^PY\n}" if name == "write_runtime_config" else r"^}"
+    match = re.search(rf"^{name}\(\) \{{\n.*?{closing}", source, re.MULTILINE | re.DOTALL)
     assert match is not None
     return match.group()
 
@@ -28,7 +30,7 @@ def test_route_selection_encodes_names_and_propagates_rejection(tmp_path: Path, 
     python.symlink_to(sys.executable)
     selection = 'Taiwan "quoted" \\ route 台灣\nsecond line'
     script = (
-        _function("scripts/ensure-mihomo-proxy.sh", "select_openai_route")
+        _function("scripts/ensure-mihomo-proxy.sh", "select_route")
         + """
 controller_secret() { printf '' ; }
 curl() {
@@ -41,7 +43,7 @@ curl() {
   done
   return "$CONTROLLER_STATUS"
 }
-select_openai_route
+select_route OpenAI "$OPENAI_SELECTION"
 """
     )
     result = subprocess.run(
@@ -82,3 +84,58 @@ def test_primary_stop_guard_is_strict_only_for_stop(action: str, allowed: str, e
         check=False,
     )
     assert result.returncode == expected
+
+
+@pytest.mark.parametrize(
+    ("group", "status", "calls"),
+    [("", 0, []), ("A/B", 0, ["A%2FB", "Google"]), ("A/B", 22, ["A%2FB"])],
+)
+def test_optional_google_selection(tmp_path: Path, group: str, status: int, calls: list[str]) -> None:
+    python = tmp_path / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    launcher = "scripts/ensure-mihomo-proxy.sh"
+    script = "\n".join([_function(launcher, "select_route"), _function(launcher, "select_google_route")])
+    script += """
+controller_secret() { printf ''; }
+curl() { echo "${!#}" >&2; return "$STATUS"; }
+select_google_route
+"""
+    result = subprocess.run(
+        ["bash", "-eu", "-c", script],
+        env={
+            **os.environ,
+            "ROOT_DIR": str(tmp_path),
+            "CONTROLLER_URL": "http://invalid.example",
+            "GOOGLE_GROUP_SELECTION": group,
+            "GOOGLE_NODE_SELECTION": "example",
+            "STATUS": str(status),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) == (status == 0)
+    assert result.stderr.splitlines() == [f"http://invalid.example/proxies/{name}" for name in calls]
+
+
+@pytest.mark.parametrize("nameserver", ["", "udp://192.0.2.1:53"])
+def test_proxy_dns_override_is_optional(tmp_path: Path, nameserver: str) -> None:
+    source = tmp_path / "source.yaml"
+    target = tmp_path / "runtime.yaml"
+    source.write_text("dns:\n  proxy-server-nameserver: [original]\nproxies:\n  - name: mock\n")
+    script = _function("scripts/ensure-mihomo-proxy.sh", "write_runtime_config")
+    script = script.replace('"$ROOT_DIR/.venv/bin/python"', shlex.quote(sys.executable))
+    subprocess.run(
+        ["bash", "-eu", "-c", script + "\nwrite_runtime_config"],
+        env={
+            **os.environ,
+            "ROOT_DIR": str(tmp_path),
+            "SOURCE_CONFIG": str(source),
+            "RUNTIME_CONFIG": str(target),
+            "OPENAI_PROBE_URL": "https://invalid.example",
+            "MIHOMO_PROXY_SERVER_NAMESERVER": nameserver,
+        },
+        check=True,
+    )
+    assert (nameserver or "original") in target.read_text()
