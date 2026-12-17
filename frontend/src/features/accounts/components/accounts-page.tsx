@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { AlertMessage } from "@/components/alert-message";
 import { LoadingOverlay } from "@/components/layout/loading-overlay";
+import { Button } from "@/components/ui/button";
 import {
   Select,
   SelectContent,
@@ -227,9 +228,28 @@ export function AccountsPage() {
         <AlertMessage variant="error">{mutationError}</AlertMessage>
       ) : null}
 
-      {!accountsQuery.data ? (
-        <AccountsSkeleton />
-      ) : (
+      {accountsQuery.isError ? (
+        <AlertMessage variant="error">
+          <span role="alert">
+            {accountsQuery.isRefetchError
+              ? "Could not refresh accounts. Showing the last loaded list."
+              : "Could not load accounts."}{" "}
+            {accountsQuery.error.message}
+          </span>{" "}
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={accountsQuery.isFetching}
+            onClick={() => void accountsQuery.refetch()}
+          >
+            Retry
+          </Button>
+        </AlertMessage>
+      ) : null}
+
+      {accountsQuery.isPending ? <AccountsSkeleton /> : null}
+      {accountsQuery.data ? (
         <div className="grid min-w-0 gap-4 lg:grid-cols-[22rem_minmax(0,1fr)]">
           <div className="min-w-0 rounded-xl border bg-card p-4">
             <AccountList
@@ -287,7 +307,7 @@ export function AccountsPage() {
             }
           />
         </div>
-      )}
+      ) : null}
 
       <ImportDialog
         open={importDialog.open}

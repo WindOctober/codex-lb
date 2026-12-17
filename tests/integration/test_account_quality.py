@@ -27,7 +27,12 @@ NOW = datetime(2026, 11, 14, 12)
 
 
 async def create_account(
-    account_id="paid", *, status=AccountStatus.ACTIVE, plan="pro", provider=ACCOUNT_PROVIDER_OPENAI_OAUTH
+    account_id="paid",
+    *,
+    status=AccountStatus.ACTIVE,
+    plan="pro",
+    provider=ACCOUNT_PROVIDER_OPENAI_OAUTH,
+    last_refresh=NOW,
 ):
     encryptor = TokenEncryptor()
     async with SessionLocal() as session:
@@ -38,7 +43,7 @@ async def create_account(
                 plan_type=plan,
                 provider_kind=provider,
                 status=status,
-                last_refresh=NOW,
+                last_refresh=last_refresh,
                 chatgpt_account_id=f"upstream-{account_id}",
                 access_token_encrypted=encryptor.encrypt("test-access"),
                 refresh_token_encrypted=encryptor.encrypt("test-refresh"),
@@ -76,7 +81,7 @@ async def test_only_one_worker_claims_and_expired_worker_cannot_commit(db_setup)
         account = await session.get(Account, "paid")
         monitor = await session.get(AccountQualityMonitor, "paid")
         assert account.status == AccountStatus.PAUSED
-        assert monitor.next_check_at == later + timedelta(hours=2)
+        assert monitor.next_check_at == later + timedelta(minutes=30)
         assert QualityState.model_validate_json(monitor.state_json).last.action == "paused"
         assert not await QualityRepository(session).complete(new, observation, later)
 
@@ -128,6 +133,37 @@ async def test_api_exposes_monitor_state_without_probe_side_effects(async_client
     assert quality["last"]["candyAnswer"] == 21
     assert quality["last"]["checkedAt"].endswith("Z")
     assert quality["nextCheckAt"] is None
+
+
+@pytest.mark.asyncio
+async def test_stored_format_failure_is_degraded_without_rewriting_history_or_account(async_client):
+    await create_account(status=AccountStatus.PAUSED)
+    observation = {
+        "checked_at": NOW.isoformat(),
+        "candy_answer": None,
+        "error": "Candy answer was not an unambiguous 21 or 29",
+    }
+    stored = json.dumps({"label": "smart", "last": observation, "history": [observation]})
+    due = NOW + timedelta(hours=2)
+    async with SessionLocal() as session:
+        session.add(AccountQualityMonitor(account_id="paid", state_json=stored, next_check_at=due))
+        await session.commit()
+    response = await async_client.get("/api/accounts")
+    assert response.status_code == 200
+    account = response.json()["accounts"][0]
+    assert account["status"] == "paused"
+    quality = account["quality"]
+    assert quality["label"] == "degraded"
+    for entry in [quality["last"], *quality["history"]]:
+        assert entry["candyAnswer"] == "invalid"
+        assert entry["error"] is None
+        assert entry["fingerprint"] is None
+        assert entry["action"] is None
+    async with SessionLocal() as session:
+        record = await session.get(AccountQualityMonitor, "paid")
+        assert record.state_json == stored
+        assert record.next_check_at == due
+        assert record.claim_token is None
 
 
 @pytest.mark.asyncio
@@ -190,6 +226,11 @@ async def test_eligibility_change_and_expiry_fence_results_without_replacement_w
         (AccountStatus.ACTIVE, 29, "error"),
         (AccountStatus.PAUSED, 21, "astra"),
         (AccountStatus.PAUSED, 21, "error"),
+        (AccountStatus.PAUSED, "29。", "unused"),
+        (AccountStatus.PAUSED, "21。", "unused"),
+        (AccountStatus.ACTIVE, "答案是29", "luna"),
+        (AccountStatus.ACTIVE, "", "incomplete"),
+        (AccountStatus.ACTIVE, r"\boxed{29}", "error"),
     ],
 )
 async def test_isolated_backend_probes_only_before_status_switch(
@@ -228,7 +269,7 @@ async def test_isolated_backend_probes_only_before_status_switch(
     monkeypatch.setenv("CODEX_LB_UPSTREAM_EGRESS_MODE", "direct")
     monkeypatch.setenv("CODEX_LB_ACCOUNT_QUALITY_MONITOR_ENABLED", "false")
     get_settings.cache_clear()
-    await create_account(status=status)
+    await create_account(status=status, last_refresh=utcnow())
     if status == AccountStatus.PAUSED and answer == 21:
         now = utcnow()
         state = QualityState(
@@ -286,7 +327,7 @@ async def test_isolated_backend_probes_only_before_status_switch(
             assert account["status"] == expected_status
             assert account["quality"]["label"] == ("smart" if answer == 21 else "degraded")
             last = account["quality"]["last"]
-            assert last["candyAnswer"] == answer
+            assert last["candyAnswer"] == (answer if answer in (21, 29) else "invalid")
             assert last["action"] == {"luna": "paused", "astra": "activated"}.get(detector_result)
             assert bool(last["error"]) is (detector_result in {"incomplete", "error"})
             if detector_result == "unused":

@@ -61,6 +61,29 @@ describe("Account quality presentation", () => {
     expect(screen.getByText("正常")).toBeInTheDocument();
   });
 
+  it("displays a 30-minute regular cadence for paused accounts outside recovery", () => {
+    render(
+      <AccountQualityPanel
+        account={createAccountSummary({
+          status: "paused",
+          quality: quality({
+            label: "degraded",
+            recoveryStartedAt: null,
+            recoveryPasses: 0,
+            last: {
+              checkedAt: "2026-11-14T12:00:00Z",
+              candyAnswer: 29,
+              error: null,
+              action: null,
+              fingerprint: null,
+            },
+          }),
+        })}
+      />,
+    );
+    expect(screen.getByText("每 30 分钟检测")).toBeInTheDocument();
+  });
+
   it("does not display a stale smart label as a successful failed check", () => {
     const state = quality();
     state.last = {
@@ -126,6 +149,77 @@ describe("Account quality presentation", () => {
     );
     expect(screen.getByText("正常")).toBeInTheDocument();
     expect(screen.queryByText("切换确认指纹")).not.toBeInTheDocument();
+  });
+
+  it.each([null, "Probe failed (TimeoutError)"])(
+    "shows malformed completed answers as degraded even when fingerprint confirmation fails (%s)",
+    (error) => {
+      const state = quality();
+      state.last = {
+        ...state.last!,
+        candyAnswer: "invalid",
+        fingerprint: null,
+        error,
+      };
+      state.history = [state.last];
+      render(
+        <AccountQualityPanel
+          account={createAccountSummary({ quality: state })}
+        />,
+      );
+      expect(screen.getAllByText("降智")).toHaveLength(3);
+      expect(
+        screen.getByText("未按要求在最后一行输出 21 或 29。"),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("检测异常")).not.toBeInTheDocument();
+      expect(screen.queryByText("正常")).not.toBeInTheDocument();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(screen.queryByText("29")).not.toBeInTheDocument();
+      if (error) {
+        expect(
+          screen.getByText("未取得切换依据，保持当前账号状态"),
+        ).toBeInTheDocument();
+      } else {
+        expect(screen.queryByText("切换确认指纹")).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it("merges 29 and format failures into one degraded span without crossing transport failures", () => {
+    const base = { ...quality().last!, fingerprint: null };
+    const history: AccountQuality["history"] = [
+      { ...base, checkedAt: "2026-11-14T00:00:00Z", candyAnswer: 29 },
+      { ...base, checkedAt: "2026-11-14T01:00:00Z", candyAnswer: "invalid" },
+      { ...base, checkedAt: "2026-11-14T02:00:00Z", candyAnswer: 29 },
+      { ...base, checkedAt: "2026-11-14T03:00:00Z", candyAnswer: "invalid" },
+      {
+        ...base,
+        checkedAt: "2026-11-14T04:00:00Z",
+        candyAnswer: null,
+        error: "Probe failed (TimeoutError)",
+      },
+      { ...base, checkedAt: "2026-11-14T05:00:00Z", candyAnswer: "invalid" },
+      { ...base, checkedAt: "2026-11-14T06:00:00Z", candyAnswer: 21 },
+    ];
+    render(
+      <AccountQualityPanel
+        account={createAccountSummary({ quality: quality({ history }) })}
+      />,
+    );
+    const groups = within(
+      screen.getByRole("list", { name: "检测时间段" }),
+    ).getAllByRole("listitem");
+    expect(groups).toHaveLength(4);
+    expect(groups[0]).toHaveTextContent("正常");
+    expect(groups[1]).toHaveTextContent("降智");
+    expect(groups[2]).toHaveTextContent("检测异常");
+    expect(groups[3]).toHaveTextContent("降智");
+    expect(groups[3]).toHaveTextContent("4 次检测");
+    expect(groups[3]).toHaveTextContent("含 2 次未按格式输出");
+    expect(groups[3]).not.toHaveTextContent("检测异常");
+    const times = groups[3].querySelectorAll("time");
+    expect(times[0]).toHaveAttribute("datetime", history[0].checkedAt);
+    expect(times[1]).toHaveAttribute("datetime", history[3].checkedAt);
   });
 
   it("groups chronological runs newest-first without merging across changed answers or losing evidence", () => {

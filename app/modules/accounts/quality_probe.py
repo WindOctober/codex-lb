@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import logging
 import math
 import re
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -12,7 +13,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from app.core.clients.proxy import stream_responses
+from app.core.auth.refresh import RefreshError
+from app.core.clients.proxy import ProxyResponseError, stream_responses
 from app.core.crypto import TokenEncryptor
 from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonObject
@@ -129,15 +131,79 @@ class _OutputItem(BaseModel):
     content: list[_TextPart] = Field(default_factory=list)
 
 
+class _ErrorDetail(BaseModel):
+    code: str | None = None
+    type: str | None = None
+
+
+class _IncompleteDetails(BaseModel):
+    reason: str | None = None
+
+
 class _Response(BaseModel):
     status: str | None = None
     output: list[_OutputItem] = Field(default_factory=list)
+    error: _ErrorDetail | None = None
+    incomplete_details: _IncompleteDetails | None = None
 
 
 class _ProbeEvent(BaseModel):
     type: str
     delta: str = ""
     response: _Response | None = None
+    error: _ErrorDetail | None = None
+
+
+logger = logging.getLogger(__name__)
+_SAFE_DIAGNOSTIC_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
+
+
+class _ProbeStreamError(RuntimeError):
+    def __init__(self, message: str, *, diagnostic: str) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+def _safe_token(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = value.strip()
+    return cleaned if _SAFE_DIAGNOSTIC_TOKEN.fullmatch(cleaned) else None
+
+
+def _event_diagnostic(event: _ProbeEvent) -> str:
+    event_name = _safe_token(event.type) or "stream_error"
+    detail: str | None = None
+    if event.response is not None:
+        if event.response.incomplete_details is not None:
+            detail = _safe_token(event.response.incomplete_details.reason)
+        if detail is None and event.response.error is not None:
+            detail = _safe_token(event.response.error.code) or _safe_token(event.response.error.type)
+        if detail is None and event.type == "response.completed":
+            detail = _safe_token(event.response.status)
+    if detail is None and event.error is not None:
+        detail = _safe_token(event.error.code) or _safe_token(event.error.type)
+    return f"{event_name}: {detail}" if detail else event_name
+
+
+def _format_probe_exception(exc: Exception, *, stage: str) -> str:
+    if isinstance(exc, _ProbeStreamError):
+        return f"Probe failed ({exc.diagnostic})"
+    if isinstance(exc, ProxyResponseError):
+        code: str | None = None
+        err = exc.payload.get("error") if isinstance(exc.payload, dict) else None
+        if isinstance(err, dict):
+            raw_code = err.get("code") or err.get("type")
+            if isinstance(raw_code, str):
+                code = _safe_token(raw_code)
+        suffix = f"HTTP {exc.status_code}: {code}" if code else f"HTTP {exc.status_code}"
+        return f"Probe failed ({suffix})"
+    if isinstance(exc, RefreshError):
+        code = _safe_token(exc.code)
+        return f"Probe failed (refresh: {code})" if code else "Probe failed (RefreshError)"
+    if stage != "candy":
+        return f"Probe failed ({stage} {type(exc).__name__})"
+    return f"Probe failed ({type(exc).__name__})"
 
 
 async def probe_text(account: Account, prompt: str, effort: str) -> str:
@@ -158,6 +224,7 @@ async def probe_text(account: Account, prompt: str, effort: str) -> str:
             account.chatgpt_account_id,
             raise_for_status=True,
             upstream_stream_transport_override="http",
+            codex_installation_id=account.codex_installation_id,
         )
         async with aclosing(cast(AsyncGenerator[str, None], stream)):
             return await _read_probe_stream(stream)
@@ -171,14 +238,20 @@ async def _read_probe_stream(stream: AsyncIterator[str]) -> str:
             continue
         event = _ProbeEvent.model_validate(data)
         if event.type in {"response.failed", "response.incomplete", "error"}:
-            raise RuntimeError("Upstream probe did not complete")
+            raise _ProbeStreamError(
+                "Upstream probe did not complete",
+                diagnostic=_event_diagnostic(event),
+            )
         if event.type == "response.output_text.delta":
             text += event.delta
             if len(text) > 65536:
-                raise RuntimeError("Probe output exceeded limit")
+                raise _ProbeStreamError("Probe output exceeded limit", diagnostic="output_limit_exceeded")
         if event.type == "response.completed" and event.response is not None:
             if event.response.status not in {None, "completed"}:
-                raise RuntimeError("Upstream probe terminal status was not completed")
+                raise _ProbeStreamError(
+                    "Upstream probe terminal status was not completed",
+                    diagnostic=_event_diagnostic(event),
+                )
             output = "\n".join(
                 part.text
                 for item in event.response.output
@@ -187,9 +260,9 @@ async def _read_probe_stream(stream: AsyncIterator[str]) -> str:
                 if part.type == "output_text"
             )
             if len(output) > 65536:
-                raise RuntimeError("Probe output exceeded limit")
+                raise _ProbeStreamError("Probe output exceeded limit", diagnostic="output_limit_exceeded")
             return output or text
-    raise RuntimeError("Probe stream ended without a completed response")
+    raise _ProbeStreamError("Probe stream ended without a completed response", diagnostic="stream_eof")
 
 
 class AccountQualityProbe:
@@ -198,6 +271,7 @@ class AccountQualityProbe:
 
     async def run(self, account: Account, state: QualityState) -> QualityObservation:
         result = QualityObservation(checked_at=utcnow())
+        stage = "refresh"
         try:
             async with asyncio.timeout(540):
                 async with get_background_session() as session:
@@ -205,10 +279,10 @@ class AccountQualityProbe:
                         account,
                         deactivate_on_permanent_error=False,
                     )
-                result.candy_answer = candy_answer(await probe_text(account, CANDY_PROMPT, "high"))
-                if result.candy_answer is None:
-                    result.error = "Candy answer was not an unambiguous 21 or 29"
-                elif fingerprint_needed(state, account.status, result.candy_answer):
+                stage = "candy"
+                result.candy_answer = candy_answer(await probe_text(account, CANDY_PROMPT, "high")) or "invalid"
+                if fingerprint_needed(state, account.status, result.candy_answer):
+                    stage = "fingerprint"
                     challenges = self.detector.library.generate_challenges(self.detector.templates)
                     async with asyncio.TaskGroup() as group:
                         calls = [
@@ -224,6 +298,12 @@ class AccountQualityProbe:
                         result.error = "Fingerprint samples were incomplete or invalid"
         except Exception as exc:
             # Provider exceptions may contain credentials or arbitrary response bodies.
-            result.error = f"Probe failed ({type(exc).__name__})"
+            result.error = _format_probe_exception(exc, stage=stage)
+            logger.warning(
+                "Account quality probe failed account_id=%s stage=%s error=%s",
+                account.id,
+                stage,
+                result.error,
+            )
         result.checked_at = utcnow()
         return result

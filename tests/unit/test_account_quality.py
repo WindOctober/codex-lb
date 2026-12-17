@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +15,7 @@ from app.modules.accounts.quality import (
     fingerprint_needed,
     transition_quality,
 )
-from app.modules.accounts.quality_probe import candy_answer, probe_text
+from app.modules.accounts.quality_probe import AccountQualityProbe, candy_answer, probe_text
 
 pytestmark = pytest.mark.unit
 NOW = datetime(2026, 11, 14, 12)
@@ -55,21 +56,23 @@ def test_candy_only_accepts_final_unambiguous_answer(text, expected):
         (LUNA.model_copy(update={"confidence": 0.89}), AccountStatus.ACTIVE, "degraded"),
     ],
 )
-def test_only_auto_pause_requires_complete_confident_luna(fingerprint, status, label):
+@pytest.mark.parametrize("answer", [29, "invalid"])
+def test_only_auto_pause_requires_complete_confident_luna(fingerprint, status, label, answer):
     previous = QualityState(label="smart", last_candy_answer=21)
-    assert fingerprint_needed(previous, AccountStatus.ACTIVE, 29)
+    assert fingerprint_needed(previous, AccountStatus.ACTIVE, answer)
     result = transition_quality(
         previous,
         AccountStatus.ACTIVE,
         QualityObservation(
             checked_at=NOW,
-            candy_answer=29,
+            candy_answer=answer,
             fingerprint=fingerprint,
         ),
     )
     assert result.status == status
     assert result.state.label == label
-    assert result.next_check_at == NOW + timedelta(hours=2 if status == AccountStatus.PAUSED else 1)
+    assert result.state.last.candy_answer == answer
+    assert result.next_check_at == NOW + timedelta(minutes=30 if status == AccountStatus.PAUSED else 60)
 
 
 def test_full_recovery_has_three_additional_samples_and_final_fingerprint():
@@ -96,7 +99,7 @@ def test_full_recovery_has_three_additional_samples_and_final_fingerprint():
     assert result.next_check_at == NOW + timedelta(minutes=90)
 
 
-@pytest.mark.parametrize("failure", ["timeout", "29", "low_confidence", "luna"])
+@pytest.mark.parametrize("failure", ["timeout", "29", "invalid", "low_confidence", "luna"])
 def test_unsuccessful_recovery_does_not_activate(failure):
     state = QualityState(
         label="recovering",
@@ -111,14 +114,17 @@ def test_unsuccessful_recovery_does_not_activate(failure):
     elif failure == "29":
         observation.candy_answer = 29
         observation.fingerprint = LUNA
+    elif failure == "invalid":
+        observation.candy_answer = "invalid"
+        assert not fingerprint_needed(state, AccountStatus.PAUSED, "invalid")
     else:
         observation.fingerprint = LUNA if failure == "luna" else ASTRA.model_copy(update={"confidence": 0.8})
     result = transition_quality(state, AccountStatus.PAUSED, observation)
     assert result.status == AccountStatus.PAUSED
     assert result.state.recovery_passes == 0
     assert result.state.recovery_started_at is None
-    assert result.next_check_at == observation.checked_at + timedelta(hours=2)
-    assert result.state.label == ("degraded" if failure == "29" else "smart")
+    assert result.next_check_at == observation.checked_at + timedelta(minutes=30)
+    assert result.state.label == ("degraded" if failure in {"29", "invalid"} else "smart")
 
 
 @pytest.mark.parametrize("label", ["unknown", "smart", "degraded", "suspect", "recovering"])
@@ -132,7 +138,7 @@ def test_routine_results_never_fingerprint_and_active_21_does_not_start_recovery
     assert result.next_check_at == NOW + timedelta(hours=1)
 
 
-@pytest.mark.parametrize("answer", [21, 29])
+@pytest.mark.parametrize("answer", [21, 29, "invalid"])
 def test_fingerprint_error_preserves_candy_verdict_without_switching(answer):
     status = AccountStatus.PAUSED if answer == 21 else AccountStatus.ACTIVE
     state = QualityState(
@@ -181,6 +187,14 @@ def test_network_error_does_not_invent_a_quality_verdict():
     assert result.state.label == "smart"
     assert result.status == AccountStatus.ACTIVE
     assert result.state.last.error == "TimeoutError"
+    assert result.next_check_at == NOW + timedelta(hours=1)
+
+    paused_result = transition_quality(
+        QualityState(label="degraded"), AccountStatus.PAUSED, QualityObservation(checked_at=NOW, error="TimeoutError")
+    )
+    assert paused_result.state.label == "degraded"
+    assert paused_result.status == AccountStatus.PAUSED
+    assert paused_result.next_check_at == NOW + timedelta(minutes=30)
 
 
 @pytest.mark.asyncio
@@ -218,3 +232,28 @@ async def test_direct_probe_requires_terminal_success_and_closes_stream(monkeypa
     assert kwargs["upstream_stream_transport_override"] == "http"
     assert account.status == AccountStatus.PAUSED
     assert "session_id" in headers
+
+
+@pytest.mark.asyncio
+async def test_probe_records_sanitized_diagnostic_without_raw_message(monkeypatch):
+    async def fake_ensure_fresh(self, account, *, deactivate_on_permanent_error=True):
+        return account
+
+    async def fake_stream(payload, headers, token, account_id, **kwargs):
+        yield (
+            'data: {"type":"response.incomplete","response":{"status":"incomplete",'
+            '"incomplete_details":{"reason":"max_output_tokens"}}}\n\n'
+        )
+
+    monkeypatch.setattr("app.modules.accounts.quality_probe.AuthManager.ensure_fresh", fake_ensure_fresh)
+    monkeypatch.setattr("app.modules.accounts.quality_probe.stream_responses", fake_stream)
+    account = Account(
+        id="paused-diag",
+        chatgpt_account_id="exact-upstream-account",
+        status=AccountStatus.PAUSED,
+        access_token_encrypted=TokenEncryptor().encrypt("secret-token-value"),
+    )
+    obs = await AccountQualityProbe(SimpleNamespace()).run(account, QualityState())
+    assert obs.candy_answer is None
+    assert obs.error == "Probe failed (response.incomplete: max_output_tokens)"
+    assert "secret-token-value" not in (obs.error or "")

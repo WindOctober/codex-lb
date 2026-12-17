@@ -1,11 +1,31 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 
 import App from "@/App";
+import { server } from "@/test/mocks/server";
 import { renderWithProviders } from "@/test/utils";
 
 describe("accounts flow integration", () => {
+  it("recovers from a rejected list and keeps loaded accounts if a refresh fails", async () => {
+    const user = userEvent.setup({ delay: null });
+    server.use(http.get("/api/accounts", () => HttpResponse.json({ accounts: null })));
+    window.history.pushState({}, "", "/accounts");
+    const { queryClient } = renderWithProviders(<App />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load accounts. Response schema mismatch");
+    server.resetHandlers();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect((await screen.findAllByText("primary@example.com")).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    server.use(http.get("/api/accounts", () => new HttpResponse(null, { status: 503 })));
+    await act(() => queryClient.invalidateQueries({ queryKey: ["accounts", "list"] }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Showing the last loaded list");
+    expect(screen.getAllByText("primary@example.com").length).toBeGreaterThan(0);
+  });
+
   it("updates the five-hour routing override", async () => {
     const user = userEvent.setup({ delay: null });
 

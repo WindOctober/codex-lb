@@ -24,6 +24,15 @@ function candyFailed(observation?: AccountQuality["last"]) {
   return Boolean(observation?.error && observation.candyAnswer == null);
 }
 
+function candyVerdict(observation?: AccountQuality["last"]) {
+  const answer = observation?.candyAnswer;
+  return answer === 21
+    ? "smart"
+    : answer === 29 || answer === "invalid"
+      ? "degraded"
+      : "unknown";
+}
+
 function groupHistory(history: AccountQuality["history"]) {
   const groups: AccountQuality["history"][] = [];
   const ordered = [...history].sort(
@@ -33,7 +42,8 @@ function groupHistory(history: AccountQuality["history"]) {
     const group = groups.at(-1);
     if (
       entry.candyAnswer != null &&
-      group?.[0].candyAnswer === entry.candyAnswer
+      group &&
+      candyVerdict(group[0]) === candyVerdict(entry)
     ) {
       group.push(entry);
     } else {
@@ -50,11 +60,7 @@ export function AccountQualityBadge({
 }) {
   // Derive the verdict from Candy, including observations saved before the
   // switch-only fingerprint policy. Fingerprint failures are not Candy failures.
-  const answer = quality?.last?.candyAnswer;
-  const [label, style] =
-    qualityStyles[
-      answer === 21 ? "smart" : answer === 29 ? "degraded" : "unknown"
-    ];
+  const [label, style] = qualityStyles[candyVerdict(quality?.last)];
   const status =
     quality && !quality.eligible
       ? "不参与监测"
@@ -94,7 +100,7 @@ export function AccountQualityPanel({ account }: { account: AccountSummary }) {
   const cadence = recovering
     ? "每 10 分钟复检"
     : account.status === "paused"
-      ? "每 2 小时检测"
+      ? "每 30 分钟检测"
       : "每小时检测";
   return (
     <section
@@ -128,18 +134,25 @@ export function AccountQualityPanel({ account }: { account: AccountSummary }) {
               <p
                 className={cn(
                   "mt-1 text-3xl font-semibold tabular-nums",
-                  last?.candyAnswer === 21
+                  candyVerdict(last) === "smart"
                     ? "text-emerald-600 dark:text-emerald-400"
-                    : last?.candyAnswer === 29
+                    : candyVerdict(last) === "degraded"
                       ? "text-rose-600 dark:text-rose-400"
                       : "text-muted-foreground",
                 )}
               >
-                {last?.candyAnswer ?? "—"}
+                {last?.candyAnswer === "invalid"
+                  ? "降智"
+                  : (last?.candyAnswer ?? "—")}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                21 正常 · 29 降智
+                21 正常 · 29 或未按格式输出均为降智
               </p>
+              {last?.candyAnswer === "invalid" ? (
+                <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">
+                  未按要求在最后一行输出 21 或 29。
+                </p>
+              ) : null}
             </div>
             {hasFingerprint ? (
               <div className="min-w-0 rounded-lg border bg-background/70 p-3">
@@ -222,7 +235,11 @@ export function AccountQualityPanel({ account }: { account: AccountSummary }) {
                 {historyGroups.map((entries, index) => {
                   const first = entries[0];
                   const last = entries[entries.length - 1];
-                  const answer = first.candyAnswer;
+                  const verdict = candyVerdict(first);
+                  const invalidCount = entries.filter(
+                    (entry) => entry.candyAnswer === "invalid",
+                  ).length;
+                  const answer = invalidCount > 0 ? null : first.candyAnswer;
                   const evidence = entries.filter(
                     (entry) =>
                       entry.fingerprint != null ||
@@ -234,30 +251,32 @@ export function AccountQualityPanel({ account }: { account: AccountSummary }) {
                       key={`${first.checkedAt}-${index}`}
                       className={cn(
                         "min-w-0 rounded-lg border border-l-4 bg-background/60 p-3 text-xs",
-                        answer === 21
+                        verdict === "smart"
                           ? "border-l-emerald-500"
-                          : answer === 29
+                          : verdict === "degraded"
                             ? "border-l-rose-500"
                             : "border-l-amber-500",
                       )}
                     >
                       <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={cn(
-                            "font-semibold tabular-nums",
-                            answer === 21
-                              ? "text-emerald-600 dark:text-emerald-400"
-                              : answer === 29
-                                ? "text-rose-600 dark:text-rose-400"
-                                : "text-amber-600 dark:text-amber-400",
-                          )}
-                        >
-                          {answer ?? "!"}
-                        </span>
+                        {invalidCount === 0 ? (
+                          <span
+                            className={cn(
+                              "font-semibold tabular-nums",
+                              verdict === "smart"
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : verdict === "degraded"
+                                  ? "text-rose-600 dark:text-rose-400"
+                                  : "text-amber-600 dark:text-amber-400",
+                            )}
+                          >
+                            {answer ?? "!"}
+                          </span>
+                        ) : null}
                         <span className="font-medium">
-                          {answer === 21
+                          {verdict === "smart"
                             ? "正常"
-                            : answer === 29
+                            : verdict === "degraded"
                               ? "降智"
                               : candyFailed(first)
                                 ? "检测异常"
@@ -267,6 +286,11 @@ export function AccountQualityPanel({ account }: { account: AccountSummary }) {
                           {entries.length} 次检测
                         </span>
                       </div>
+                      {invalidCount > 0 ? (
+                        <p className="mt-2 text-rose-600 dark:text-rose-400">
+                          含 {invalidCount} 次未按格式输出，均计为降智。
+                        </p>
+                      ) : null}
                       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
                         <time dateTime={first.checkedAt}>
                           {formatDateTimeInline(first.checkedAt)}

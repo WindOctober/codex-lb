@@ -144,7 +144,7 @@ class QualityRepository:
             results[account.id] = AccountQuality(
                 enabled=enabled,
                 eligible=eligible,
-                label=state.label,
+                label="degraded" if state.last is not None and state.last.candy_answer == "invalid" else state.label,
                 last=state.last,
                 next_check_at=record.next_check_at if record and enabled and eligible else None,
                 checking=bool(

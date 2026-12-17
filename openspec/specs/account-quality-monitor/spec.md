@@ -7,7 +7,7 @@ Monitor paid account response quality with guarded automatic state transitions.
 ## Requirements
 
 ### Requirement: Persistent account-specific probe scheduling
-When enabled, the monitor SHALL probe non-free OpenAI OAuth accounts in active state every hour and paused state every two hours. Other providers and states MUST be excluded. Due times and expiring claims MUST survive process restart; only one valid claim per account may commit a result. Probes MUST target that account directly without routing, temporary activation, or resets.
+When enabled, the monitor SHALL probe non-free OpenAI OAuth accounts in active state every hour and paused state every 30 minutes. Other providers and states MUST be excluded. Due times and expiring claims MUST survive process restart; only one valid claim per account may commit a result. Probes MUST target that account directly without routing, temporary activation, or resets.
 
 #### Scenario: Paused paid account is due
 - **WHEN** its persisted due time arrives
@@ -15,12 +15,18 @@ When enabled, the monitor SHALL probe non-free OpenAI OAuth accounts in active s
 - **AND** another worker cannot claim the same unexpired lease
 
 ### Requirement: Evidence-gated degradation
-Candy SHALL distinguish 21 (normal), 29 (degraded), and unknown/error independently of fingerprint results. Routine checks MUST NOT fingerprint. The monitor SHALL run one three-challenge fingerprint only when preparing to pause an active account with Candy 29 or reactivate a paused account after the final recovery sample. Only a complete Luna fingerprint with confidence at least 0.90 alongside Candy 29 SHALL automatically pause an active account. Returned model names alone MUST NOT serve as fingerprints.
+
+Candy SHALL report 21 as normal and 29 or a completed malformed final answer as degraded. Store malformed answers as `invalid`. Transport failures and incomplete streams have no verdict. Fingerprints MUST NOT change Candy results. Only a degraded active account with three complete Luna challenges and confidence of at least 0.90 SHALL be automatically paused.
+
+#### Scenario: Deciding whether to fingerprint
+- **WHEN** the monitor prepares to pause a degraded active account or reactivate a paused account after its final recovery sample
+- **THEN** it runs one three-challenge fingerprint
+- **AND** routine checks skip fingerprinting and model names alone never confirm a fingerprint
 
 #### Scenario: Normal account changes to 29
 - **WHEN** Candy changes from 21 to 29 and the fingerprint confidently matches Luna
 - **THEN** the account is marked degraded and paused atomically with the observation
-- **AND** its next regular probe is due in two hours
+- **AND** its next regular probe is due in 30 minutes
 
 #### Scenario: Fingerprint is incomplete or conflicting
 - **WHEN** Candy is 29 but fingerprint evidence is incomplete, low-confidence, or non-Luna
@@ -31,8 +37,21 @@ Candy SHALL distinguish 21 (normal), 29 (degraded), and unknown/error independen
 - **THEN** the monitor performs only one Candy request and no fingerprint requests, including first observations
 - **AND** the quality badge is normal for 21 and degraded for 29
 
+#### Scenario: Completed response does not follow the answer format
+- **WHEN** a completed Candy response has no valid final 21/29 answer
+- **THEN** the observation records `invalid` and the account is labeled degraded, not abnormal or unknown
+- **AND** recovery progress is cancelled
+- **AND** a paused account remains on its 30-minute schedule without a fingerprint
+- **AND** an active account is paused only if a switch-confirmation fingerprint confidently matches Luna
+
 ### Requirement: Sustained recovery before activation
-Candy 21 on a paused account SHALL begin a 30-minute observation period. Three subsequent 21 observations SHALL occur at least ten minutes apart, with the final sample no earlier than thirty minutes after observation began and accompanied by a complete Astra fingerprint of confidence at least 0.90. Only then SHALL a paused account become active. A Candy failure or 29 MUST cancel progress. A failed or unconfirmed final fingerprint MUST keep the account paused and reset recovery progress, but MUST NOT override the normal Candy verdict. An already-active account returning 21 MUST stay on its hourly schedule without recovery probing.
+
+Candy 21 on a paused account SHALL start 30 minutes of observation. Reactivation requires three further 21 results at least ten minutes apart, the last at least 30 minutes after the first, with a complete Astra fingerprint at confidence ≥0.90. A Candy failure, 29 or invalid answer MUST cancel progress. Active accounts returning 21 keep hourly checks.
+
+#### Scenario: Final confirmation fails
+- **WHEN** the final fingerprint fails or does not confirm Astra
+- **THEN** the account stays paused and recovery progress resets
+- **AND** the normal Candy verdict remains visible
 
 #### Scenario: Recovery succeeds
 - **WHEN** t0 starts observation and t+10, t+20, t+30 each return 21 with Astra on the last check
@@ -52,14 +71,37 @@ Manual account pause/reactivate operations SHALL invalidate in-flight monitor cl
 - **THEN** the older probe cannot reactivate it or restore old recovery progress
 
 ### Requirement: Account-level monitoring UI
-Accounts SHALL show prominent text-and-color quality badges (正常 for Candy 21, 降智 for Candy 29) and a default monitoring panel containing last observation, Candy answer, next check, separate recovery progress, and bounded history. Fingerprint evidence SHALL be displayed only when attempted for a switch; fingerprint failures MUST NOT replace Candy values or labels with error indicators, including stored historical observations. Users SHALL be able to switch to quota history. The Additional Quotas card SHALL be removed from this view without deleting backend quota collection or selection constraints.
+
+Accounts SHALL display distinct colored text badges (正常 for 21, 降智 for 29 or malformed answers). The default panel MUST show last observation, Candy result, next check, separate recovery progress and bounded history. Users can switch to quota history. Removing the Additional Quotas card MUST preserve backend quota collection and routing constraints.
+
+#### Scenario: Review malformed results and switch evidence
+- **WHEN** a result is invalid or a stored observation has no number and exactly `Candy answer was not an unambiguous 21 or 29`
+- **THEN** the panel displays 降智 with a format explanation without an alert, separate stage, extra probe or account mutation
+- **AND** only attempted switches show fingerprint evidence and failures never replace current or historical Candy labels or values
 
 #### Scenario: Monitoring is unavailable
 - **WHEN** monitoring is disabled, has no result, or the last Candy probe failed
 - **THEN** the UI explicitly distinguishes that condition from a normal or degraded account
 
+#### Scenario: Account list cannot be loaded or refreshed
+- **WHEN** the Accounts list request fails, including response validation
+- **THEN** the page SHALL show a retryable list error instead of a loading placeholder
+- **AND** a failed refresh SHALL keep the previously loaded list visible and identify it as stale
+
 ### Requirement: Consecutive Candy history spans
-The monitoring history SHALL sort observations chronologically and group only consecutive equal valid Candy answers into newest-first spans showing the first and last observed timestamps, quality label, and sample count. Single-sample spans SHALL show one timestamp. Unknown or failed Candy observations MUST each form a separate boundary, even between equal answers. Fingerprint differences or failures accompanying a valid Candy answer MUST NOT split a span. Fingerprint evidence and automatic actions MUST remain inspectable with their original timestamps within the span. Grouping MUST NOT modify stored history, query-cache data, probe scheduling, or account status, and MUST NOT extend a span to the present or next scheduled check.
+
+History SHALL group chronologically consecutive equal Candy verdicts and display spans newest first with quality, count and first and last observed times. Single samples show one time. Adjacent 29 and invalid answers share one degraded span with format failures identified. Each unknown or failed Candy request MUST break the span. Fingerprint changes or failures MUST NOT split a verdict span.
+
+#### Scenario: Inspect a grouped span
+- **WHEN** the operator opens a span
+- **THEN** fingerprint evidence and automatic actions retain their original timestamps
+- **AND** no span extends to the present or the next check
+- **AND** grouping leaves storage, query cache, scheduling and account status unchanged
+
+#### Scenario: Malformed answers continue a degraded span
+- **WHEN** chronological Candy results are 29, invalid, 29, invalid
+- **THEN** history displays one degraded span with four observations and two format failures
+- **AND** no detection-error badge or separate invalid stage is displayed
 
 #### Scenario: Repeated normal checks include an earlier fingerprint
 - **WHEN** 01:25 and 02:26 both return 21, with a fingerprint only at 01:25

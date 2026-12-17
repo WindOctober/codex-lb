@@ -72,7 +72,9 @@ export const AccountAvailabilityBreakdownSchema = z.object({
 
 export const QualityObservationSchema = z.object({
   checkedAt: z.string().datetime({ offset: true }),
-  candyAnswer: z.union([z.literal(21), z.literal(29)]).nullable(),
+  candyAnswer: z
+    .union([z.literal(21), z.literal(29), z.literal("invalid")])
+    .nullable(),
   fingerprint: z.object({
     model: z.string().nullable(),
     confidence: z.number().min(0).max(1).nullable(),
