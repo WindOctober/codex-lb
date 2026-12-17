@@ -56,3 +56,7 @@ var/
 .venv
 
 .omx/
+
+# Local one-off schedules contain operator account identifiers and deadlines.
+/scripts/scheduled_agy_reset_watchdog.py
+/scripts/scheduled_reset_credits.py
